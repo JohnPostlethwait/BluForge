@@ -301,6 +301,105 @@ func TestADriveAttachedLaterIsFound(t *testing.T) {
 	}
 }
 
+// A drive plugged back in with a disc in it is read only once the drive is
+// ready. On 2026-12-01 the BU40N came back from a replug spinning a disc up,
+// and makemkvcon was started on it every five seconds, at every sysfs pass,
+// until it stopped answering "loading".
+func TestADriveAttachedWithADiscWaitsForTheDriveToBeReady(t *testing.T) {
+	src := newFakeSource()
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+
+	src.attach(2, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "BEVERLY_HILLS_COP")
+	src.setStatus("/dev/sr2", drives.StatusDiscOK)
+	src.setNotReady("/dev/sr2", "NOT READY 04/01")
+	for i := 0; i < 5; i++ {
+		m.refreshSlots(context.Background(), true)
+	}
+	if n := src.identifies(); n != 0 {
+		t.Fatalf("makemkvcon was started %d times on a drive that was not ready", n)
+	}
+
+	src.setReady("/dev/sr2")
+	m.refreshSlots(context.Background(), true)
+	if d := m.GetDrive(2); d == nil || d.DiscName() != "BEVERLY_HILLS_COP" {
+		t.Fatalf("drive 2 = %+v, want Beverly Hills Cop once ready", d)
+	}
+	for i := 0; i < 3; i++ {
+		m.refreshSlots(context.Background(), true)
+	}
+	if n := src.identifies(); n != 1 {
+		t.Errorf("identified %d times, want once", n)
+	}
+}
+
+// A drive that is still spinning up when it attaches can say "not ready" to
+// the status ioctl as well. It waits the same way.
+func TestADriveAttachedNotReadyWaits(t *testing.T) {
+	src := newFakeSource()
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+
+	src.attach(2, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "BEVERLY_HILLS_COP")
+	src.setStatus("/dev/sr2", drives.StatusNotReady)
+	src.setNotReady("/dev/sr2", "NOT READY 04/01")
+	m.refreshSlots(context.Background(), true)
+	m.refreshSlots(context.Background(), true)
+
+	if n := src.identifies(); n != 0 {
+		t.Errorf("makemkvcon was started %d times on a drive that was not ready", n)
+	}
+}
+
+// An empty drive has nothing to spin up and is identified at once.
+func TestAnEmptyDriveAttachedIsIdentifiedAtOnce(t *testing.T) {
+	src := newFakeSource()
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+
+	src.attach(2, "BD-RE PIONEER BD-RW BDR-XD08U 1.04 SER2", "")
+	src.setStatus("/dev/sr2", drives.StatusNoDisc)
+	src.setNotReady("/dev/sr2", "NOT READY 3A/00")
+	m.refreshSlots(context.Background(), true)
+
+	if m.GetDrive(2) == nil {
+		t.Error("an empty drive attached later was not identified")
+	}
+}
+
+// A probe of a drive that has stopped answering blocks in the kernel. Later
+// sysfs passes must not pile more probes onto it.
+func TestAnAttachedDriveIsProbedOneAtATime(t *testing.T) {
+	src := newFakeSource()
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+
+	hang := make(chan struct{})
+	src.mu.Lock()
+	src.hang = map[string]chan struct{}{"/dev/sr2": hang}
+	src.mu.Unlock()
+	var probes sync.WaitGroup
+	src.attach(2, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "BEVERLY_HILLS_COP")
+	src.setStatus("/dev/sr2", drives.StatusDiscOK)
+	probes.Add(1)
+	go func() {
+		defer probes.Done()
+		m.refreshSlots(context.Background(), true)
+	}()
+	eventually(t, func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.probing["/dev/sr2"]
+	}, "the first probe to start")
+	m.refreshSlots(context.Background(), true) // must not block on a second probe
+
+	close(hang)
+	probes.Wait()
+	if n := src.identifies(); n != 1 {
+		t.Errorf("identified %d times, want once", n)
+	}
+}
+
 // The watcher drives disc changes: a disc leaving is an eject, one arriving is
 // identified under its drive's hold and announced. Two discs of a set sharing
 // one label are told apart this way, because the tray opening between them is

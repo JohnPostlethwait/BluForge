@@ -82,6 +82,9 @@ type Manager struct {
 	// awaiting holds each drive whose disc has arrived and that has not yet
 	// said it is ready. See awaitReady.
 	awaiting map[int]*readyWait
+	// appearing holds each drive that has appeared in sysfs with a disc and
+	// has not yet said it is ready. See attachedReady.
+	appearing map[int]*readyWait
 	// probing marks the devices whose watcher probe is still running. A probe
 	// of a hung drive blocks in the kernel; it must not hold up the others, and
 	// a second one must not pile onto it.
@@ -119,6 +122,7 @@ func NewManager(src DriveSource, onEvent func(DriveEvent)) *Manager {
 		ignoredIdx:  make(map[int]bool),
 		identifying: make(map[int]*identifyRun),
 		awaiting:    make(map[int]*readyWait),
+		appearing:   make(map[int]*readyWait),
 		probing:     make(map[string]bool),
 		now:         time.Now,
 	}
@@ -273,7 +277,18 @@ func (m *Manager) refreshSlots(ctx context.Context, wait bool) {
 		if _, running := m.identifying[idx]; running {
 			continue
 		}
+		if s.Device != "" {
+			if m.probing[s.Device] {
+				continue
+			}
+			m.probing[s.Device] = true
+		}
 		fresh = append(fresh, s)
+	}
+	for idx := range m.appearing {
+		if _, ok := present[idx]; !ok {
+			delete(m.appearing, idx)
+		}
 	}
 	m.mu.Unlock()
 	m.dispatch(pending)
@@ -283,12 +298,75 @@ func (m *Manager) refreshSlots(ctx context.Context, wait bool) {
 		wg.Add(1)
 		go func(s drives.Slot) {
 			defer wg.Done()
-			m.identify(ctx, s.Index)
+			if s.Device != "" {
+				defer func() {
+					m.mu.Lock()
+					delete(m.probing, s.Device)
+					m.mu.Unlock()
+				}()
+			}
+			if m.attachedReady(s) {
+				m.identify(ctx, s.Index)
+			}
 		}(s)
 	}
 	if wait {
 		wg.Wait()
 	}
+}
+
+// attachedReady reports whether a drive that has appeared in sysfs may be
+// identified now.
+//
+// A drive plugged in with a disc in it is spinning that disc up, exactly as
+// when a disc arrives in a drive already known, and gets the same gate: no
+// makemkvcon until the drive answers TEST UNIT READY. A drive not ready is
+// asked again at the next sysfs pass, with one TEST UNIT READY rather than a
+// makemkvcon run. On 2026-12-01 the BU40N came back from a replug spinning a
+// disc up and makemkvcon was started on it every five seconds until it
+// stopped answering "loading".
+//
+// A drive with no disc, or one the status ioctl cannot read (off Linux, or a
+// transient open error), has nothing to wait for and is identified at once.
+func (m *Manager) attachedReady(s drives.Slot) bool {
+	if s.Device == "" {
+		return true
+	}
+	switch m.src.ProbeStatus(s.Device) {
+	case drives.StatusDiscOK, drives.StatusNotReady:
+	case drives.StatusGone:
+		return false
+	default:
+		return true
+	}
+
+	m.mu.Lock()
+	w := m.appearing[s.Index]
+	if w == nil {
+		w = &readyWait{since: m.now()}
+		m.appearing[s.Index] = w
+		m.mu.Unlock()
+		slog.Info("drive: attached with a disc; waiting for the drive to be ready",
+			"drive_index", s.Index, "device", s.Device)
+	} else {
+		m.mu.Unlock()
+	}
+
+	r := m.src.ProbeReady(s.Device)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !r.Ready {
+		if r.Reason != w.reason {
+			w.reason = r.Reason
+			slog.Info("drive: not ready yet", "drive_index", s.Index, "device", s.Device, "reason", r.Reason)
+		}
+		return false
+	}
+	delete(m.appearing, s.Index)
+	slog.Info("drive: ready; identifying the disc", "drive_index", s.Index, "device", s.Device,
+		"after", m.now().Sub(w.since).Round(time.Second).String())
+	return true
 }
 
 func (m *Manager) forgetLocked(idx int) {
