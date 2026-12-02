@@ -109,6 +109,10 @@ const (
 	// still exits zero, so this is the only signal that a rip which appeared to
 	// succeed produced nothing.
 	MsgCopyFailed = 5037
+	// MsgUsingJavaRuntime — "Using Java runtime from %1". makemkvcon is about to
+	// run the disc's Java menu program to find its main title, which can take
+	// minutes with no other output.
+	MsgUsingJavaRuntime = 3344
 
 	// Read errors during a copy. makemkvcon reports them and carries on
 	// retrying, for hours on a bad patch, while progress stands still.

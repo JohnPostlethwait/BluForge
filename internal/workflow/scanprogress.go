@@ -51,10 +51,19 @@ type scanState struct {
 	// retry, and the SSE hub closes a client whose buffer fills, forcing it to
 	// reconnect and resync.
 	lastBroadcast time.Time
+	// menus is set while makemkvcon runs the disc's menu program. Messages
+	// then do not replace scanMenusOperation; a new step does.
+	menus bool
 }
 
 // scanNarrationInterval bounds how often an unchanged scan re-announces itself.
 const scanNarrationInterval = time.Second
+
+// scanMenusOperation is shown while makemkvcon runs a disc's Java menu program.
+// It prints nothing else until that finishes, which can take several minutes:
+// five for El Mariachi on 2026-12-02, under its raw "Using Java runtime from
+// /usr/lib/jvm/…" line.
+const scanMenusOperation = "Running the disc's menu program to find the main title. This can take several minutes."
 
 // StartScan runs a scan in the background, returning as soon as it is under
 // way.
@@ -155,7 +164,11 @@ func (o *Orchestrator) scanProgressFn(driveIndex int) func(makemkv.Event) {
 		// PRGT/PRGC name the step. A message is the fallback: on a damaged disc
 		// the read errors are the only sign of life for minutes at a time.
 		operation := ev.Operation
-		if operation == "" && ev.Message != nil {
+		menus := ev.Message != nil && ev.Message.Code == makemkv.MsgUsingJavaRuntime
+		switch {
+		case menus:
+			operation = scanMenusOperation
+		case operation == "" && ev.Message != nil:
 			operation = ev.Message.Text
 		}
 		if operation == "" {
@@ -168,12 +181,19 @@ func (o *Orchestrator) scanProgressFn(driveIndex int) func(makemkv.Event) {
 			o.scanMu.Unlock()
 			return
 		}
+		if st.menus && ev.Operation == "" && !menus {
+			o.scanMu.Unlock()
+			return
+		}
+		st.menus = menus
 		// A new step (PRGT/PRGC) goes out at once; there are a handful per scan.
 		// Message text changes on nearly every line, and makemkvcon prints
 		// dozens at once at the end of a scan: sent each time, that burst
 		// overflowed a page's event buffer and cost it the stream. Messages
 		// share the interval.
-		newStep := ev.Operation != "" && ev.Operation != st.operation
+		// The menu program is a step too, and makemkvcon says nothing after it
+		// that would carry a throttled update out.
+		newStep := operation != st.operation && (ev.Operation != "" || menus)
 		due := newStep || time.Since(st.lastBroadcast) >= scanNarrationInterval
 		st.operation = operation
 		if due {

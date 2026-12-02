@@ -265,6 +265,58 @@ func TestScanMessagesDoNotFloodThePage(t *testing.T) {
 	waitFor(t, "the scan to finish", func() bool { return !orch.ScanStatus(0).Active })
 }
 
+// makemkvcon runs some Blu-rays' Java menu programs to find the main title,
+// and says nothing until they finish: five minutes for El Mariachi on
+// 2026-12-02, under a banner reading "Using Java runtime from /usr/lib/jvm/…".
+// The page says what is happening in plain words, and the messages that
+// follow do not replace it.
+func TestTheScanSaysWhenItRunsTheDiscsMenus(t *testing.T) {
+	scanner := newProgressScanner(
+		makemkv.Event{Type: "MSG", Message: &makemkv.Message{Code: 3306,
+			Text: "Can't read AACS VID from disc - most likely current AACS host certificate is revoked by your drive"}},
+		makemkv.Event{Type: "MSG", Message: &makemkv.Message{Code: makemkv.MsgUsingJavaRuntime,
+			Text: "Using Java runtime from /usr/lib/jvm/java-21-openjdk-amd64/bin/java"}},
+		makemkv.Event{Type: "MSG", Message: &makemkv.Message{Code: 3307, Text: "some later message"}},
+	)
+	rec := &broadcastRecorder{}
+	orch, _, _ := setupOrchestratorWithScannerAndBroadcast(t, scanner, rec.fn)
+
+	if err := orch.StartScan(0); err != nil {
+		t.Fatalf("StartScan: %v", err)
+	}
+	<-scanner.started
+	if op := orch.ScanStatus(0).Operation; op != scanMenusOperation {
+		t.Errorf("operation = %q, want %q", op, scanMenusOperation)
+	}
+	// Sent at once, though a message went out less than a second before:
+	// nothing follows it for minutes to carry a throttled update.
+	sent := rec.named("disc_scan")
+	if op, _ := sent[len(sent)-1]["operation"].(string); op != scanMenusOperation {
+		t.Errorf("last operation sent = %q, want %q", op, scanMenusOperation)
+	}
+	close(scanner.release)
+	waitFor(t, "the scan to finish", func() bool { return !orch.ScanStatus(0).Active })
+}
+
+// A new step after the menus is shown as usual.
+func TestAStepAfterTheMenusReplacesThem(t *testing.T) {
+	scanner := newProgressScanner(
+		makemkv.Event{Type: "MSG", Message: &makemkv.Message{Code: makemkv.MsgUsingJavaRuntime, Text: "Using Java runtime"}},
+		makemkv.Event{Type: "PRGC", Operation: "Analyzing seamless segments"},
+	)
+	orch, _, _ := setupOrchestratorWithScanner(t, scanner)
+
+	if err := orch.StartScan(0); err != nil {
+		t.Fatalf("StartScan: %v", err)
+	}
+	<-scanner.started
+	if op := orch.ScanStatus(0).Operation; op != "Analyzing seamless segments" {
+		t.Errorf("operation = %q, want the new step", op)
+	}
+	close(scanner.release)
+	waitFor(t, "the scan to finish", func() bool { return !orch.ScanStatus(0).Active })
+}
+
 // A page that missed the terminal event has to be able to ask how the scan
 // ended. Events are not replayed, so without this a missed "done" left the
 // banner up and a missed "failed" could pass off old titles as a fresh read.
