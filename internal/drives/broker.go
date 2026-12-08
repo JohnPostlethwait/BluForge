@@ -240,12 +240,12 @@ func (b *Broker) Do(ctx context.Context, idx int, purpose string, fn func(ctx co
 
 	d := &Drive{b: b, idx: idx, device: device}
 	held := time.Now()
+	before := readCounters(device)
 	slog.Debug("drives: holding", "drive_index", idx, "device", device, "purpose", purpose,
-		"waited", held.Sub(waitStart).String())
+		"waited", held.Sub(waitStart).String(), "scsi_state", before.State)
 	defer func() {
 		d.release()
-		slog.Debug("drives: released", "drive_index", idx, "purpose", purpose,
-			"held", time.Since(held).String())
+		journal(idx, device, purpose, time.Since(held), before, readCounters(device))
 	}()
 
 	return fn(context.WithValue(ctx, holdKey{}, &hold{drive: d, global: !b.isolated}), d)
@@ -276,3 +276,32 @@ func (b *Broker) detached(ctx context.Context, fn func(ctx context.Context) erro
 // the disc leaves the drive: a live filesystem on media that is gone is what
 // wedged drives before, and a reader part-way through has already lost it.
 func (b *Broker) ReleaseMount(device string) error { return b.forceUnmount(device) }
+
+// journal records what one hold did to its drive, by the kernel's count: how
+// many SCSI commands were sent, how many failed, and the device's state after.
+// The kernel counts every command, so this shows a drive starting to fail
+// even when the program driving it said nothing about it.
+//
+// One line per hold, at INFO: a hold is a scan, a rip or an identify, each
+// already announced. A hold whose commands failed, or that left the device
+// in a state other than running, is a WARN.
+func journal(idx int, device, purpose string, held time.Duration, before, after Counters) {
+	attrs := []any{"drive_index", idx, "device", device, "purpose", purpose,
+		"held", held.Round(time.Millisecond).String()}
+	if !before.OK || !after.OK {
+		slog.Info("drive: released", append(attrs, "scsi_counters", "unavailable")...)
+		return
+	}
+	req, done, errs := after.sub(before)
+	attrs = append(attrs, "scsi_commands", req, "scsi_completed", done, "scsi_errors", errs,
+		"scsi_errors_total", after.Errors, "scsi_state", after.State)
+	switch {
+	case errs > 0:
+		slog.Warn("drive: released; SCSI commands failed while it was held", attrs...)
+		return
+	case after.State != "running":
+		slog.Warn("drive: released; the kernel no longer reports it running", attrs...)
+		return
+	}
+	slog.Info("drive: released", attrs...)
+}
