@@ -66,7 +66,7 @@ func TestWithoutIsolationNothingIsConfined(t *testing.T) {
 // The helper is this binary re-run with the drive and the makemkvcon argv.
 func TestHelperCommandRunsMakemkvconUnderTheHelper(t *testing.T) {
 	args := []string{"-r", "info", "dev:/dev/sr1"}
-	cmd := helperCommand(context.Background(), "/dev/sr1", args)
+	cmd := helperCommand(context.Background(), "/dev/sr1", false, args)
 
 	self, err := os.Executable()
 	if err != nil {

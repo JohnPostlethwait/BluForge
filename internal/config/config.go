@@ -30,6 +30,9 @@ type AppConfig struct {
 	// KLFO82D3028"). Matched by makemkv.DriveIdentity, which drops the firmware
 	// revision, so the stored name is for display and need not be current.
 	IgnoredDrives []string `yaml:"ignored_drives,omitempty"`
+	// SCSITrace runs each scan and rip under strace and saves the drive
+	// commands of a failed one to /config/logs. Off by default: it slows rips.
+	SCSITrace bool `yaml:"scsi_trace"`
 }
 
 // defaults returns an AppConfig populated with all default values.
@@ -106,6 +109,13 @@ func LoadFromEnv() AppConfig {
 			cfg.KeepLosslessAudio = b
 		} else {
 			slog.Warn("ignoring invalid env var value", "var", "BLUFORGE_KEEP_LOSSLESS_AUDIO", "value", v)
+		}
+	}
+	if v := os.Getenv("BLUFORGE_SCSI_TRACE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.SCSITrace = b
+		} else {
+			slog.Warn("ignoring invalid env var value", "var", "BLUFORGE_SCSI_TRACE", "value", v)
 		}
 	}
 	if v := os.Getenv("MAKEMKV_KEY"); v != "" {

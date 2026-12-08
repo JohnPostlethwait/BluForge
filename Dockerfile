@@ -29,6 +29,9 @@ ENV MAKEMKV_VERSION=${MAKEMKV_VERSION}
 # scratched disc. MakeMKV abandons a title on an unrecoverable read; ddrescue
 # zero-fills it so the read succeeds and the film survives with a glitch.
 #
+# strace records the SCSI commands makemkvcon sends a drive when the
+# "Record drive commands" setting is on. See internal/makemkv/trace.go.
+#
 # default-jre-headless is for BD-Java. Blu-rays can carry Java programs that
 # hold track metadata, select playlists, and on some discs take part in the
 # copy protection. Without a java binary MakeMKV warns on every such disc, gets
@@ -39,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     default-jre-headless \
     libssl3 libexpat1 \
     libcurl4t64 zlib1g lsscsi \
-    gosu libcap2-bin tini \
+    gosu libcap2-bin tini strace \
     build-essential pkg-config wget \
     libc6-dev libssl-dev libexpat1-dev zlib1g-dev \
     libavcodec-dev libavutil-dev libavformat-dev \

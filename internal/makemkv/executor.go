@@ -2,6 +2,7 @@ package makemkv
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,7 +49,13 @@ func (r *realRunner) Run(ctx context.Context, args ...string) (*strings.Reader, 
 	slog.Debug("makemkvcon: executing", "args", args)
 
 	cmd := makemkvconCommand(ctx, args...)
-	out, err := cmd.CombinedOutput()
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := startCmd(ctx, cmd)
+	if err == nil {
+		err = waitCmd(ctx, cmd)
+	}
+	out := buf.Bytes()
 	if err != nil {
 		slog.Error("makemkvcon: command failed", "args", args, "error", err, "output_bytes", len(out))
 		// Return output even on error so callers can inspect messages.
@@ -81,7 +88,7 @@ func (r *realRunner) RunStream(ctx context.Context, onLine func(string), args ..
 	}
 	cmd.Stderr = cmd.Stdout
 
-	if err := cmd.Start(); err != nil {
+	if err := startCmd(ctx, cmd); err != nil {
 		return fmt.Errorf("makemkv: start: %w", err)
 	}
 
@@ -97,7 +104,7 @@ func (r *realRunner) RunStream(ctx context.Context, onLine func(string), args ..
 		slog.Error("makemkvcon: scanner error", "error", scanErr)
 	}
 
-	return cmd.Wait()
+	return waitCmd(ctx, cmd)
 }
 
 // ErrNoOpticalDrives reports that makemkvcon could not see any optical drive.
@@ -157,6 +164,41 @@ type Executor struct {
 	// is what wedges the drive, so the disc must not be driven while one is held.
 	// It returns an error when the device cannot be confirmed unmounted.
 	unmountBefore func(devicePath string) error
+	// traceSCSI reports whether makemkvcon commands on a drive should run under
+	// strace. Asked as each operation starts, so a settings change applies to
+	// the next scan or rip. See WithSCSITrace.
+	traceSCSI func() bool
+}
+
+// WithSCSITrace runs each scan and rip of a drive under strace while enabled
+// reports true, and saves the drive commands of a failed one beside its
+// makemkvcon debug log. See Trace.
+func WithSCSITrace(enabled func() bool) Option {
+	return func(e *Executor) { e.traceSCSI = enabled }
+}
+
+// traced returns ctx carrying a new Trace when tracing is on and src is a
+// drive.
+func (e *Executor) traced(ctx context.Context, src Source) context.Context {
+	if e.traceSCSI == nil || !src.IsDisc() || !e.traceSCSI() {
+		return ctx
+	}
+	return WithTrace(ctx, NewTrace())
+}
+
+// saveTrace writes ctx's trace, if any, to the failure log directory as name.
+func (e *Executor) saveTrace(ctx context.Context, name string) {
+	t := TraceFrom(ctx)
+	if t == nil || e.failureLogDir == "" {
+		return
+	}
+	dst := filepath.Join(e.failureLogDir, name)
+	if err := t.Save(dst); err != nil {
+		slog.Error("makemkvcon: could not save the SCSI trace", "path", dst, "error", err)
+		return
+	}
+	slog.Error("makemkvcon: saved the SCSI trace of the failed run", "path", dst,
+		"failed_commands", len(t.Failed()))
 }
 
 // NewExecutor creates an Executor. By default it uses the real makemkvcon
@@ -399,6 +441,16 @@ func (e *Executor) ScanSource(ctx context.Context, src Source) (*DiscScan, error
 // buffering its output until exit meant nothing could distinguish that from a
 // hung process — not the UI, not the log. onEvent may be nil.
 func (e *Executor) ScanSourceWithProgress(ctx context.Context, src Source, onEvent func(Event)) (*DiscScan, error) {
+	ctx = e.traced(ctx, src)
+	scan, err := e.scanSource(ctx, src, onEvent)
+	if err != nil {
+		e.saveTrace(ctx, fmt.Sprintf("scan-%s-%s-scsi.log",
+			sanitizeForFilename(src.Arg()), time.Now().UTC().Format("20060102T150405Z")))
+	}
+	return scan, err
+}
+
+func (e *Executor) scanSource(ctx context.Context, src Source, onEvent func(Event)) (*DiscScan, error) {
 	slog.Info("executor: starting scan", "source", src.Arg())
 
 	driveIndex := src.DriveIndex
@@ -905,6 +957,7 @@ func (e *Executor) runEvents(ctx context.Context, onEvent func(Event), args ...s
 // depending on title size and drive speed.
 func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expectSource string, outputDir string, onEvent func(Event), selection *SelectionOpts) error {
 	devicePath := src.Device
+	ctx = e.traced(ctx, src)
 	target, ctx, err := e.resolve(ctx, src)
 	if err != nil {
 		return err
@@ -981,7 +1034,7 @@ func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expect
 	}
 	cmd.Stderr = cmd.Stdout
 
-	if err := cmd.Start(); err != nil {
+	if err := startCmd(runCtx, cmd); err != nil {
 		return fmt.Errorf("makemkv: start rip %s title %d: %w", target, titleID, err)
 	}
 
@@ -991,7 +1044,7 @@ func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expect
 	kill := func() { stopRip() }
 	guardErr, copyFailed, debugLogPath := streamRip(stdout, titleID, expectSource, expectedDuplicatesFromContext(ctx), skippedPlaylistsFromContext(ctx), kill, onEvent, target)
 
-	waitErr := cmd.Wait()
+	waitErr := waitCmd(runCtx, cmd)
 	if err := ripStopped(ctx, guardErr, target, titleID); err != nil {
 		slog.Info("makemkvcon: rip stopped", "source", target, "title", titleID, "exit", waitErr)
 		return err
@@ -1023,6 +1076,8 @@ func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expect
 						"source", target, "title", titleID, "path", dst)
 				}
 			}
+
+			e.saveTrace(ctx, strings.TrimSuffix(failureLogName(ctx, target, titleID), ".log")+"-scsi.log")
 
 			tail := tailLines(debugLogPath, debugTailLines)
 			if len(tail) > 0 {

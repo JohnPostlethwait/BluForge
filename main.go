@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -105,8 +106,14 @@ func main() {
 	}
 	// The broker is the one owner of every drive: nothing else in BluForge
 	// opens a drive or runs a program against one. See internal/drives.
+	//
+	// SCSI tracing is a setting the user turns on and off while BluForge runs,
+	// so the executor asks for it as each scan or rip starts.
+	var scsiTrace atomic.Bool
+	scsiTrace.Store(cfg.SCSITrace)
 	broker := drives.New(isolationErr == nil, []makemkv.Option{
 		makemkv.WithFailureLogDir("/config/logs"),
+		makemkv.WithSCSITrace(scsiTrace.Load),
 	})
 	if path, err := exec.LookPath("makemkvcon"); err != nil {
 		slog.Error("makemkvcon not found in PATH", "error", err)
@@ -380,6 +387,11 @@ func main() {
 		DiscDBCache:  discdbCache,
 		SSEHub:       sseHub,
 		Orchestrator: orch,
+		OnSCSITraceChange: func(on bool) {
+			if scsiTrace.Swap(on) != on {
+				slog.Info("settings: drive command tracing changed", "enabled", on)
+			}
+		},
 		OnMakeMKVKeyChange: func(key string) {
 			applyMakeMKVKey("/config", key)
 		},

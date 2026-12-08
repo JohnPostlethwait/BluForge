@@ -14,6 +14,7 @@ type SettingsData struct {
 	PreferredSubtitleLangs string
 	KeepForcedSubtitles   bool
 	KeepLosslessAudio     bool
+	SCSITrace             bool
 	CSRFToken             string
 	// KeyDBStatus is "ok", "error", or "" — the outcome of the last disc-key
 	// refresh, surfaced after the redirect back to this page.
@@ -156,6 +157,16 @@ templ Settings(data SettingsData) {
 					</div>
 				</div>
 			}
+			<div class="card mb-4">
+				<h2 class="section-title">Diagnostics</h2>
+				<div class="form-group">
+					<label>
+						<input type="checkbox" name="scsi_trace" value="true" checked?={ data.SCSITrace } class="checkbox-inline"/>
+						Record drive commands during scans and rips
+					</label>
+					<p class="field-hint">Runs MakeMKV under strace. When a scan or rip fails, the commands sent to the drive and the drive's replies are saved to /config/logs as a file ending in -scsi.log. Rips may run slower while this is on. Applies from the next scan or rip.</p>
+				</div>
+			</div>
 			<div>
 				<button type="submit" class="btn btn-primary">Save Settings</button>
 			</div>

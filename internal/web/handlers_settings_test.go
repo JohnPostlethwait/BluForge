@@ -211,3 +211,39 @@ func TestHandleSettingsSave_MakeMKVKeyCleared(t *testing.T) {
 		t.Errorf("callback: want empty key on clear, got %q", callbackKey)
 	}
 }
+
+// Drive command tracing is switched on and off from the settings page, and the
+// executor hears of it without a restart.
+func TestHandleSettingsSave_SCSITraceTakesEffect(t *testing.T) {
+	srv := testSettingsServer(t)
+	var heard []bool
+	srv.onSCSITraceChange = func(on bool) { heard = append(heard, on) }
+
+	post := func(trace bool) {
+		form := url.Values{}
+		form.Set("output_dir", "/old/output")
+		form.Set("duplicate_action", "skip")
+		if trace {
+			form.Set("scsi_trace", "true")
+		}
+		req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.echo.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 redirect, got %d", rec.Code)
+		}
+	}
+
+	post(true)
+	if !srv.GetConfig().SCSITrace {
+		t.Error("SCSITrace not saved as on")
+	}
+	post(false)
+	if srv.GetConfig().SCSITrace {
+		t.Error("SCSITrace not saved as off")
+	}
+	if len(heard) != 2 || !heard[0] || heard[1] {
+		t.Errorf("callback heard %v, want [true false]", heard)
+	}
+}

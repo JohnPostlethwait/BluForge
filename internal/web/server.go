@@ -35,6 +35,9 @@ type ServerDeps struct {
 	// OnMakeMKVKeyChange is called after the MakeMKV registration key is updated
 	// via the Settings UI. It receives the new key (empty string = clear key).
 	OnMakeMKVKeyChange func(string)
+	// OnSCSITraceChange is called after settings are saved, with whether drive
+	// commands are to be traced.
+	OnSCSITraceChange func(bool)
 }
 
 // Server wraps an Echo instance and all application dependencies.
@@ -52,6 +55,7 @@ type Server struct {
 	orchestrator       *workflow.Orchestrator
 	driveSessions      *DriveSessionStore
 	onMakeMKVKeyChange func(string)
+	onSCSITraceChange  func(bool)
 	tmdbBaseURL        string // empty = use TMDB default; overridden in tests
 	keydbURL           string // empty = use FindVUK default; overridden in tests
 	keydbDataDir       string // empty = default MakeMKV data dir; overridden in tests
@@ -145,6 +149,7 @@ func NewServer(deps ServerDeps) *Server {
 		orchestrator:       deps.Orchestrator,
 		driveSessions:      NewDriveSessionStore(),
 		onMakeMKVKeyChange: deps.OnMakeMKVKeyChange,
+		onSCSITraceChange:  deps.OnSCSITraceChange,
 	}
 
 	// Static files

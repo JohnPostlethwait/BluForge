@@ -37,10 +37,19 @@ var baseDevices = []string{"null", "zero", "full", "random", "urandom", "tty"}
 //
 // It returns only on failure; on success the process becomes makemkvcon.
 func RunIsolateHelper(args []string) error {
-	if len(args) < 3 || args[1] != "--" {
-		return errors.New("usage: " + IsolateSubcommand + " /dev/srN -- makemkvcon args...")
+	usage := errors.New("usage: " + IsolateSubcommand + " /dev/srN [" + TraceFlag + "] -- makemkvcon args...")
+	if len(args) < 3 {
+		return usage
 	}
-	device, argv := args[0], args[2:]
+	device, rest := args[0], args[1:]
+	trace := rest[0] == TraceFlag
+	if trace {
+		rest = rest[1:]
+	}
+	if len(rest) < 2 || rest[0] != "--" {
+		return usage
+	}
+	argv := rest[1:]
 	if device != NoDrive && !opticalNodeRE.MatchString(device) {
 		return fmt.Errorf("isolate: %s is not an optical drive node", device)
 	}
@@ -66,6 +75,15 @@ func RunIsolateHelper(args []string) error {
 	}
 	if err := dropInheritable(); err != nil {
 		return fmt.Errorf("isolate: %w", err)
+	}
+	if trace {
+		// strace from a fixed path with fixed arguments, tracing the same fixed
+		// makemkvcon. Capabilities are already dropped, so strace holds none.
+		if _, err := os.Stat(straceProgram); err != nil {
+			return fmt.Errorf("isolate: SCSI trace: %w", err)
+		}
+		straceArgv := append(append([]string{"strace"}, straceArgs(straceOut)...), prog)
+		return syscall.Exec(straceProgram, append(straceArgv, argv[1:]...), os.Environ())
 	}
 	return syscall.Exec(prog, argv, os.Environ())
 }

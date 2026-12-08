@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // IsolateSubcommand is the hidden argument that makes the bluforge binary act
@@ -45,14 +46,34 @@ func isolationFrom(ctx context.Context) string {
 // withIsolation) runs in a private mount namespace whose /dev holds that drive
 // and nothing else, or no drive at all for NoDrive. Every other command runs
 // makemkvcon directly. Which commands run at all is internal/drives' decision.
+//
+// A ctx carrying a Trace (see WithTrace) runs makemkvcon under strace, which
+// records every command it sends the drive into the trace. Start and wait for
+// such a command with startCmd and waitCmd.
 func makemkvconCommand(ctx context.Context, args ...string) *exec.Cmd {
-	if device := isolationFrom(ctx); device != "" {
-		return isolatedCommand(ctx, device, args)
+	t := TraceFrom(ctx)
+	var cmd *exec.Cmd
+	switch device := isolationFrom(ctx); {
+	case device != "":
+		cmd = isolatedCommand(ctx, device, t != nil, args)
+	case t != nil:
+		cmd = exec.CommandContext(ctx, straceProgram, append(append(straceArgs(straceOut), "makemkvcon"), args...)...)
+		configureTeardown(cmd)
+	default:
+		cmd = exec.CommandContext(ctx, "makemkvcon", args...)
+		configureTeardown(cmd)
 	}
-	cmd := exec.CommandContext(ctx, "makemkvcon", args...)
-	configureTeardown(cmd)
+	if t != nil && cmd.Err == nil {
+		if err := t.attach(cmd, "makemkvcon "+strings.Join(args, " ")); err != nil {
+			cmd.Err = err
+		}
+	}
 	return cmd
 }
+
+// TraceFlag, placed before the helper's "--", makes the isolation helper run
+// makemkvcon under strace.
+const TraceFlag = "--trace"
 
 // isolatedCommand builds a command that runs makemkvcon confined to device. A
 // variable so tests, whose binary is not bluforge, can run makemkvcon directly.
@@ -93,8 +114,9 @@ func fileExists(p string) bool {
 }
 
 // helperCommand runs makemkvcon under the isolation helper, which moves itself
-// into a new mount namespace before it starts makemkvcon.
-func helperCommand(ctx context.Context, device string, args []string) *exec.Cmd {
+// into a new mount namespace before it starts makemkvcon. With trace, the
+// helper starts makemkvcon under strace.
+func helperCommand(ctx context.Context, device string, trace bool, args []string) *exec.Cmd {
 	self, err := helperPath()
 	if err != nil {
 		// Without our own path there is no helper to run. Running makemkvcon
@@ -104,7 +126,11 @@ func helperCommand(ctx context.Context, device string, args []string) *exec.Cmd 
 		cmd.Err = fmt.Errorf("makemkv: cannot confine makemkvcon to %s: %w", device, err)
 		return cmd
 	}
-	helperArgs := append([]string{IsolateSubcommand, device, "--", "makemkvcon"}, args...)
+	helperArgs := []string{IsolateSubcommand, device}
+	if trace {
+		helperArgs = append(helperArgs, TraceFlag)
+	}
+	helperArgs = append(append(helperArgs, "--", "makemkvcon"), args...)
 	cmd := exec.CommandContext(ctx, self, helperArgs...)
 	configureTeardown(cmd)
 	return cmd

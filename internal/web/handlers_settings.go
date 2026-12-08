@@ -27,6 +27,7 @@ func (s *Server) handleSettings(c echo.Context) error {
 		PreferredSubtitleLangs: cfg.PreferredSubtitleLangs,
 		KeepForcedSubtitles:    cfg.KeepForcedSubtitles,
 		KeepLosslessAudio:      cfg.KeepLosslessAudio,
+		SCSITrace:              cfg.SCSITrace,
 		CSRFToken:              csrfToken(c),
 		KeyDBStatus:            c.QueryParam("keydb"),
 		KeyDBKeys:              c.QueryParam("keys"),
@@ -50,6 +51,7 @@ func (s *Server) handleSettingsSave(c echo.Context) error {
 	preferredSubtitleLangs := c.FormValue("preferred_subtitle_langs")
 	keepForcedSubtitles := c.FormValue("keep_forced_subtitles") == "true"
 	keepLosslessAudio := c.FormValue("keep_lossless_audio") == "true"
+	scsiTrace := c.FormValue("scsi_trace") == "true"
 
 	form, err := c.FormParams()
 	if err != nil {
@@ -79,6 +81,7 @@ func (s *Server) handleSettingsSave(c echo.Context) error {
 		cfg.KeepForcedSubtitles = keepForcedSubtitles
 		cfg.KeepLosslessAudio = keepLosslessAudio
 		cfg.IgnoredDrives = ignoredDrives
+		cfg.SCSITrace = scsiTrace
 
 		// Only update the token if the user provided a non-masked value.
 		if githubToken != "" && githubToken != "••••••••" {
@@ -106,6 +109,10 @@ func (s *Server) handleSettingsSave(c echo.Context) error {
 	}); err != nil {
 		slog.Error("failed to save settings", "error", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to save settings.")
+	}
+
+	if s.onSCSITraceChange != nil {
+		s.onSCSITraceChange(s.GetConfig().SCSITrace)
 	}
 
 	if makemkvKey != "••••••••" && s.onMakeMKVKeyChange != nil {
