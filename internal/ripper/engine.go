@@ -214,6 +214,16 @@ search:
 // been wrong before — so throwing away a rip that may be most of the way
 // through is the worse mistake to make on it.
 func (e *Engine) RemoveQueuedForDrive(driveIndex int) int {
+	return e.dropQueued(driveIndex, ErrDiscRemoved)
+}
+
+// ErrDiscWouldNotOpen is the reason reported for a queued job dropped because
+// makemkvcon could not open the disc for the rip before it.
+var ErrDiscWouldNotOpen = errors.New("cancelled: makemkvcon could not open the disc for the rip before this one")
+
+// dropQueued settles every job waiting on a drive with reason, and returns how
+// many there were. The running job is left alone.
+func (e *Engine) dropQueued(driveIndex int, reason error) int {
 	e.mu.Lock()
 	dropped := e.queued[driveIndex]
 	delete(e.queued, driveIndex)
@@ -222,9 +232,9 @@ func (e *Engine) RemoveQueuedForDrive(driveIndex int) int {
 	// Settle outside the lock: OnComplete writes to the database, broadcasts,
 	// and releases backup claims, any of which can re-enter the engine.
 	for _, job := range dropped {
-		job.Fail(ErrDiscRemoved.Error())
+		job.Fail(reason.Error())
 		if job.OnComplete != nil {
-			_ = job.OnComplete(job, ErrDiscRemoved)
+			_ = job.OnComplete(job, reason)
 		}
 		e.notify(job)
 	}
@@ -345,8 +355,13 @@ func (e *Engine) run(job *Job) {
 
 	var lastPct int
 	var lastReadErrorNotify time.Time
+	var openFailed bool
 	err := ripWithRetry(ctx, e.executor, job, func(ev makemkv.Event) {
 		capture.Observe(ev)
+
+		if ev.Type == "MSG" && ev.Message != nil && ev.Message.Code == makemkv.MsgFailedToOpenDisc {
+			openFailed = true
+		}
 
 		// A read error goes to the page. makemkvcon prints them in bursts of
 		// hundreds, and one event each would overflow the page's stream, so
@@ -458,5 +473,14 @@ func (e *Engine) run(job *Job) {
 	}
 	e.notify(job)
 
+	// makemkvcon said it could not open the disc. Every title queued behind
+	// this one reads the same disc in the same drive, and each would start,
+	// fail the same way in half a second, and write its own failure row.
+	if openFailed && err != nil && !errors.Is(err, makemkv.ErrRipStopped) {
+		if n := e.dropQueued(job.DriveIndex, ErrDiscWouldNotOpen); n > 0 {
+			slog.Warn("rip: makemkvcon could not open the disc, dropping the drive's queue",
+				"job_id", job.ID, "drive", job.DriveIndex, "disc", job.DiscName, "dropped", n)
+		}
+	}
 	e.drainQueue(job.DriveIndex)
 }
