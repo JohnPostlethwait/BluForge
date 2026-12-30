@@ -49,12 +49,15 @@ func TestDashboardDoesNotGuessItsCounters(t *testing.T) {
 	}
 }
 
-// The card itself should still respond immediately rather than waiting on a
-// round trip — the counters are what come from the server, not the progress.
-func TestDashboardStillUpdatesTheCardImmediately(t *testing.T) {
+// A card is the server's record of its drive, whole. The rip-update handler used
+// to write a job's progress onto it, which is how a card came to say "No disc"
+// and "Ripping 25%" at once.
+func TestDashboardDoesNotAssembleCardsFromRipEvents(t *testing.T) {
 	body := ripUpdateBody(t)
 
-	if !strings.Contains(body, "drive.ripProgress") {
-		t.Error("the rip-update handler no longer touches the drive's progress")
+	for _, field := range []string{"ripProgress", "workflowStep", "store.list"} {
+		if strings.Contains(body, field) {
+			t.Errorf("the rip-update handler writes %s onto a card", field)
+		}
 	}
 }

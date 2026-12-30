@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/johnpostlethwait/bluforge/internal/drives"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
 
@@ -25,10 +26,10 @@ const (
 // JSON tags use uppercase names to match the existing SSE contract consumed
 // by Alpine.js in drive_detail.templ.
 type DriveEvent struct {
-	Type       EventType  `json:"Type"`
-	DriveIndex int        `json:"DriveIndex"`
-	DiscName   string     `json:"DiscName"`
-	State      DriveState `json:"State"`
+	Type       EventType        `json:"Type"`
+	DriveIndex int              `json:"DriveIndex"`
+	DiscName   string           `json:"DiscName"`
+	State      drivestate.State `json:"State"`
 	// DevicePath is the node the event happened to, e.g. "/dev/sr1".
 	//
 	// Carried on the event rather than looked up by index, because on a
@@ -65,10 +66,12 @@ type Manager struct {
 	src     DriveSource
 	onEvent func(DriveEvent)
 
-	mu     sync.RWMutex
-	drives map[int]*DriveStateMachine
-	known  map[int]string // disc name per drive index
-	ready  bool
+	mu sync.RWMutex
+	// state is the record of every drive. What a drive holds and is doing is
+	// kept there and nowhere in this struct; the maps below only track this
+	// manager's own running probes and identifies.
+	state *drivestate.Store
+	ready bool
 	// ignored holds the makemkv.DriveIdentity of every drive the user has told
 	// BluForge to leave alone. See SetIgnoredDrives.
 	ignored map[string]bool
@@ -119,13 +122,24 @@ const physicalConfirmDuration = 2 * time.Second
 // watchInterval is the rest between physical-status probes.
 const watchInterval = 1 * time.Second
 
+// Option configures a Manager.
+type Option func(*Manager)
+
+// WithState records drives in store, shared with whatever else works on them,
+// rather than in one of the Manager's own.
+func WithState(store *drivestate.Store) Option {
+	return func(m *Manager) { m.state = store }
+}
+
+// State is the record of every drive.
+func (m *Manager) State() *drivestate.Store { return m.state }
+
 // NewManager creates a Manager learning drives from src.
-func NewManager(src DriveSource, onEvent func(DriveEvent)) *Manager {
+func NewManager(src DriveSource, onEvent func(DriveEvent), opts ...Option) *Manager {
 	m := &Manager{
 		src:         src,
 		onEvent:     onEvent,
-		drives:      make(map[int]*DriveStateMachine),
-		known:       make(map[int]string),
+		state:       drivestate.NewStore(),
 		ignored:     make(map[string]bool),
 		names:       make(map[int]makemkv.DriveInfo),
 		ignoredIdx:  make(map[int]bool),
@@ -139,6 +153,9 @@ func NewManager(src DriveSource, onEvent func(DriveEvent)) *Manager {
 		slowProbe:   make(map[string]time.Time),
 	}
 	m.watcher = newOpticalWatcher(func() time.Time { return m.now() }, physicalConfirmDuration)
+	for _, o := range opts {
+		o(m)
+	}
 	return m
 }
 
@@ -154,26 +171,33 @@ func (m *Manager) SetIgnoredDrives(driveNames []string) {
 			set[id] = true
 		}
 	}
+	var hidden, shown []int
 	m.mu.Lock()
 	m.ignored = set
-	var pending []DriveEvent
-	var unignored []int
 	for idx, info := range m.names {
 		now := set[info.Identity()]
 		switch {
 		case now && !m.ignoredIdx[idx]:
 			m.ignoredIdx[idx] = true
-			delete(m.drives, idx)
-			delete(m.known, idx)
+			hidden = append(hidden, idx)
 		case !now && m.ignoredIdx[idx]:
 			delete(m.ignoredIdx, idx)
-			unignored = append(unignored, idx)
+			shown = append(shown, idx)
 		}
 	}
 	m.mu.Unlock()
-	m.dispatch(pending)
-	for _, idx := range unignored {
-		m.applyIdentity(m.names[idx])
+	for _, idx := range hidden {
+		m.state.Detach(idx)
+	}
+	for _, idx := range shown {
+		m.mu.RLock()
+		info := m.names[idx]
+		m.mu.RUnlock()
+		// The drive is shown at once. What it holds is not taken from the old
+		// answer, which can be days out of date: the watcher finds a disc there
+		// exactly as it finds one that has just gone in.
+		m.watcher.forget(info.DevicePath)
+		m.state.Attach(idx, info.DevicePath, info.DriveName)
 	}
 }
 
@@ -213,13 +237,11 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	slog.Info("finding drives…")
 	m.Refresh(ctx)
 
-	m.mu.RLock()
-	n := len(m.drives)
-	m.mu.RUnlock()
-	if n == 0 {
+	all := m.GetAllDrives()
+	if len(all) == 0 {
 		slog.Warn("no drives detected")
 	}
-	for _, dsm := range m.GetAllDrives() {
+	for _, dsm := range all {
 		slog.Info("drive detected", "index", dsm.Index(), "device", dsm.DevicePath(),
 			"state", dsm.State(), "disc", dsm.DiscName(), "drive_name", dsm.DriveName())
 	}
@@ -263,24 +285,27 @@ func (m *Manager) refreshSlots(ctx context.Context, wait bool) {
 
 	var pending []DriveEvent
 	var fresh []drives.Slot
-	m.mu.Lock()
-	for idx, dsm := range m.drives {
+	tracked := make(map[int]bool)
+	for _, d := range m.GetAllDrives() {
+		idx := d.Index()
 		if _, ok := present[idx]; ok {
+			tracked[idx] = true
 			continue
 		}
+		m.forget(idx, d.DevicePath())
 		pending = append(pending, DriveEvent{
-			Type: EventDriveDisconnect, DriveIndex: idx, DiscName: m.known[idx],
-			State: StateEmpty, DevicePath: dsm.DevicePath(),
+			Type: EventDriveDisconnect, DriveIndex: idx, DiscName: d.DiscName(),
+			State: drivestate.Empty, DevicePath: d.DevicePath(),
 		})
-		m.forgetLocked(idx)
 	}
+	m.mu.Lock()
 	for idx := range m.names {
 		if _, ok := present[idx]; !ok {
 			m.forgetLocked(idx)
 		}
 	}
 	for idx, s := range present {
-		if _, tracked := m.drives[idx]; tracked {
+		if tracked[idx] {
 			continue
 		}
 		if _, known := m.names[idx]; known {
@@ -381,16 +406,22 @@ func (m *Manager) attachedReady(s drives.Slot) bool {
 	return true
 }
 
+// forgetLocked drops what this manager was doing about drive idx. m.mu must be
+// held.
 func (m *Manager) forgetLocked(idx int) {
 	m.cancelIdentifyLocked(idx)
 	delete(m.awaiting, idx)
-	if dsm, ok := m.drives[idx]; ok {
-		m.watcher.forget(dsm.DevicePath())
-	}
-	delete(m.drives, idx)
-	delete(m.known, idx)
 	delete(m.names, idx)
 	delete(m.ignoredIdx, idx)
+}
+
+// forget drops a drive that is gone, and its record.
+func (m *Manager) forget(idx int, device string) {
+	m.mu.Lock()
+	m.forgetLocked(idx)
+	m.mu.Unlock()
+	m.watcher.forget(device)
+	m.state.Detach(idx)
 }
 
 // identify asks drive idx what it and its disc are called, under its hold,
@@ -412,6 +443,10 @@ func (m *Manager) identify(ctx context.Context, idx int) {
 	run := &identifyRun{cancel: cancel}
 	m.identifying[idx] = run
 	m.mu.Unlock()
+	// The disc being asked about. The answer is recorded against it and no
+	// other, however late it comes.
+	d, _ := m.state.Get(idx)
+	load := d.Load()
 
 	defer func() {
 		cancel()
@@ -423,8 +458,8 @@ func (m *Manager) identify(ctx context.Context, idx int) {
 		m.mu.Unlock()
 		// A cancelled identify was already replaced, or its disc already
 		// left; the drive's state is no longer its to settle.
-		if current {
-			m.endReading(idx)
+		if current && load != 0 {
+			m.endReading(idx, load)
 		}
 	}()
 
@@ -453,7 +488,7 @@ func (m *Manager) identify(ctx context.Context, idx int) {
 	default:
 		m.logIdentity(info)
 	}
-	m.applyIdentity(info)
+	m.applyIdentity(info, load)
 }
 
 // nameAgain asks once more about a disc makemkvcon found but could not name.
@@ -500,15 +535,13 @@ func (m *Manager) cancelIdentifyLocked(idx int) {
 	}
 }
 
-// endReading takes a drive out of StateReading when its identify ends without
-// an answer: it failed, or was cancelled. The drive is then empty as far as
-// BluForge knows, and says so rather than reading forever.
-func (m *Manager) endReading(idx int) {
-	m.mu.RLock()
-	dsm, ok := m.drives[idx]
-	m.mu.RUnlock()
-	if ok && dsm.State() == StateReading {
-		m.changeState(idx, StateEmpty, "identifying the disc ended without an answer")
+// endReading records that asking about a disc has ended, when it ended without
+// an answer. The drive said the disc is there, so it stays in the record, as a
+// disc with no name that can still be scanned. It used to be shown as an empty
+// drive.
+func (m *Manager) endReading(idx int, load drivestate.LoadID) {
+	if d, ok := m.state.Get(idx); ok && d.Load() == load && d.State() == drivestate.Reading {
+		_ = m.state.Identified(idx, load, "", "makemkvcon could not say what the disc is")
 	}
 }
 
@@ -530,10 +563,10 @@ func (m *Manager) logIdentity(info makemkv.DriveInfo) {
 }
 
 // applyIdentity records what makemkvcon said drive info.Index and its disc
-// are, and reports a disc that is new.
-func (m *Manager) applyIdentity(info makemkv.DriveInfo) {
+// are, and reports a disc that is new. load is the disc that was in the drive
+// when it was asked, or 0.
+func (m *Manager) applyIdentity(info makemkv.DriveInfo, load drivestate.LoadID) {
 	idx := info.Index
-	var pending []DriveEvent
 
 	m.mu.Lock()
 	m.names[idx] = info
@@ -542,53 +575,40 @@ func (m *Manager) applyIdentity(info makemkv.DriveInfo) {
 			slog.Info("ignoring drive", "drive_name", info.DriveName, "index", idx, "device", info.DevicePath)
 		}
 		m.ignoredIdx[idx] = true
-		delete(m.drives, idx)
-		delete(m.known, idx)
 		m.mu.Unlock()
+		m.state.Detach(idx)
 		return
-	}
-
-	dsm, ok := m.drives[idx]
-	if !ok {
-		dsm = NewDriveState(idx, info.DevicePath)
-		m.drives[idx] = dsm
-	}
-	dsm.SetDriveName(info.DriveName)
-
-	prev, hadDisc := m.known[idx]
-	switch {
-	case info.HasDisc() && (!hadDisc || prev != info.DiscName):
-		m.known[idx] = info.DiscName
-		dsm.SetDiscName(info.DiscName)
-		logState(dsm, StateDetected, "makemkvcon reports a disc")
-		dsm.SetState(StateDetected)
-		pending = append(pending, DriveEvent{
-			Type: EventDiscInserted, DriveIndex: idx, DiscName: info.DiscName,
-			State: dsm.State(), DevicePath: dsm.DevicePath(),
-		})
-	case info.HasDisc() && dsm.State() == StateReading:
-		// The disc already known, read again: back to what it was.
-		logState(dsm, StateDetected, "makemkvcon reports the same disc")
-		dsm.SetState(StateDetected)
-		pending = append(pending, DriveEvent{
-			Type: EventStateChange, DriveIndex: idx, DiscName: dsm.DiscName(),
-			State: StateDetected, DevicePath: dsm.DevicePath(),
-		})
-	case !info.HasDisc() && !hadDisc:
-		if dsm.State() != StateEmpty {
-			logState(dsm, StateEmpty, "makemkvcon reports no disc")
-			dsm.SetState(StateEmpty)
-			pending = append(pending, DriveEvent{
-				Type: EventStateChange, DriveIndex: idx, State: StateEmpty, DevicePath: dsm.DevicePath(),
-			})
-		}
 	}
 	m.mu.Unlock()
 
-	if slices.ContainsFunc(pending, func(ev DriveEvent) bool { return ev.Type == EventDiscInserted }) {
-		slog.Info("disc arrived", "drive_index", idx, "device", info.DevicePath, "disc_name", info.DiscName)
+	m.state.Attach(idx, info.DevicePath, info.DriveName)
+	if !info.HasDisc() {
+		return // endReading settles a disc the drive reported and makemkvcon did not
 	}
-	m.dispatch(pending)
+
+	before, _ := m.state.Get(idx)
+	if load == 0 {
+		if before.HasDisc() {
+			return // a disc arrived while makemkvcon was answering about an empty drive
+		}
+		var err error
+		if load, err = m.state.Arrive(idx); err != nil {
+			return
+		}
+	}
+	if err := m.state.Identified(idx, load, info.DiscName, "makemkvcon reports a disc"); err != nil {
+		slog.Info("drive: ignoring an answer about a disc that has left", "drive_index", idx,
+			"device", info.DevicePath, "disc_name", info.DiscName, "load", load)
+		return
+	}
+	if disc, ok := before.Disc(); ok && disc.Load == load && disc.Identified {
+		return // announced already
+	}
+	slog.Info("disc arrived", "drive_index", idx, "device", info.DevicePath, "disc_name", info.DiscName)
+	m.dispatch([]DriveEvent{{
+		Type: EventDiscInserted, DriveIndex: idx, DiscName: info.DiscName,
+		State: drivestate.Ready, DevicePath: info.DevicePath,
+	}})
 }
 
 // watchOnce probes every tracked drive once and acts on a confirmed change.
@@ -602,9 +622,10 @@ func (m *Manager) applyIdentity(info makemkv.DriveInfo) {
 // returned is skipped. The returned WaitGroup covers the probes started.
 func (m *Manager) watchOnce(ctx context.Context) *sync.WaitGroup {
 	var wg sync.WaitGroup
+	all := m.GetAllDrives()
 	m.mu.Lock()
-	for idx, d := range m.drives {
-		device := d.DevicePath()
+	for _, d := range all {
+		idx, device := d.Index(), d.DevicePath()
 		if device == "" {
 			continue
 		}
@@ -642,16 +663,36 @@ func (m *Manager) watchOnce(ctx context.Context) *sync.WaitGroup {
 func (m *Manager) watchDrive(ctx context.Context, idx int, device string) {
 	reading := m.src.ProbeStatus(device)
 	m.noteReading(idx, device, reading)
-	switch m.watcher.observe(device, reading) {
-	case MediaGone:
-		m.notePhysicalGone(device, reading)
+	m.watcher.observe(device, reading)
+	if !decisive(reading) {
+		return // the drive said nothing; the settled answer below would be an old one
+	}
+	present, settled := m.watcher.settled(device)
+	if !settled {
 		return
-	case MediaPresent:
+	}
+	// The drive's settled answer is compared with the record, not with its last
+	// answer. A difference is acted on whenever it is found, so a change missed
+	// while the drive was held or being identified is still put right.
+	d, ok := m.state.Get(idx)
+	if !ok {
+		return
+	}
+	m.mu.RLock()
+	_, identifying := m.identifying[idx]
+	m.mu.RUnlock()
+	switch {
+	case reading == StatusGone, !present && d.HasDisc():
+		m.notePhysicalGone(d, reading)
+		return
+	case present && !d.HasDisc() && !identifying:
 		slog.Info("drive: disc detected; waiting for the drive to be ready", "drive_index", idx, "device", device)
+		if _, err := m.state.Arrive(idx); err != nil {
+			return
+		}
 		m.mu.Lock()
 		m.awaiting[idx] = &readyWait{since: m.now()}
 		m.mu.Unlock()
-		m.changeState(idx, StateReading, "a disc arrived")
 	}
 	if reading == StatusDiscOK {
 		m.awaitReady(ctx, idx, device)
@@ -700,42 +741,6 @@ func (m *Manager) awaitReady(ctx context.Context, idx int, device string) {
 	go m.identify(ctx, idx)
 }
 
-// SetDriveState overrides a drive's state and emits a state_change event.
-//
-// Used for states nothing physical reports — notably StateRecovering, which is
-// driven by BluForge rather than by the drive.
-//
-// StateDetected here means the caller's work is over, not that it saw a disc: a
-// recovery sets it as it ends, and the disc may have left meanwhile. So it is
-// taken only when a disc is known. Otherwise the drive is reading if a disc is
-// being identified, and empty if not.
-func (m *Manager) SetDriveState(index int, state DriveState) {
-	reason := "set by disc recovery"
-	if state == StateDetected {
-		m.mu.RLock()
-		_, known := m.known[index]
-		_, identifying := m.identifying[index]
-		_, awaiting := m.awaiting[index]
-		m.mu.RUnlock()
-		if !known {
-			state, reason = StateEmpty, "disc recovery ended and the disc has left"
-			if identifying || awaiting {
-				state, reason = StateReading, "disc recovery ended while a new disc is being read"
-			}
-		}
-	}
-	m.changeState(index, state, reason)
-}
-
-// logState records a drive changing state and why. Every change goes through
-// it, so the log alone explains the state on the page.
-func logState(dsm *DriveStateMachine, to DriveState, reason string) {
-	if from := dsm.State(); from != to {
-		slog.Info("drive: state changed", "drive_index", dsm.Index(), "device", dsm.DevicePath(),
-			"from", from, "to", to, "reason", reason)
-	}
-}
-
 // noteReading logs a drive's status when it differs from its last one. Unknown
 // is skipped: it is what a held drive reads as, not something the drive said.
 func (m *Manager) noteReading(idx int, device string, reading DriveStatus) {
@@ -752,64 +757,27 @@ func (m *Manager) noteReading(idx int, device string, reading DriveStatus) {
 	}
 }
 
-// changeState sets a drive's state, logs why, and announces it.
-func (m *Manager) changeState(index int, state DriveState, reason string) {
-	m.mu.RLock()
-	dsm, ok := m.drives[index]
-	m.mu.RUnlock()
-	if !ok {
-		return
-	}
-	logState(dsm, state, reason)
-	dsm.SetState(state)
-	m.dispatch([]DriveEvent{{
-		Type: EventStateChange, DriveIndex: index, DiscName: dsm.DiscName(),
-		State: state, DevicePath: dsm.DevicePath(),
-	}})
-}
-
 // notePhysicalGone records a removal the watcher confirmed: the disc left, or
 // the drive's node vanished. It resets the drive and fires the event that
 // releases mounts and cancels work on it. reading is what confirmed it.
-func (m *Manager) notePhysicalGone(devicePath string, reading DriveStatus) {
-	disconnected := reading == StatusGone
-	m.mu.Lock()
-	var (
-		idx   int
-		dsm   *DriveStateMachine
-		found bool
-		prev  string
-	)
-	for i, d := range m.drives {
-		if d.DevicePath() == devicePath {
-			idx, dsm, found, prev = i, d, true, m.known[i]
-			break
-		}
-	}
-	if !found {
-		m.mu.Unlock()
-		return
-	}
-	m.cancelIdentifyLocked(idx)
-	delete(m.awaiting, idx)
-	logState(dsm, StateEmpty, "the drive's status: "+reading.String())
-	dsm.ForceReset()
-	delete(m.known, idx)
-	if disconnected {
-		m.forgetLocked(idx)
-	}
-	m.mu.Unlock()
-
+func (m *Manager) notePhysicalGone(d drivestate.Drive, reading DriveStatus) {
+	idx, device := d.Index(), d.DevicePath()
 	evType := EventDiscEjected
-	if disconnected {
+	if reading == StatusGone {
 		evType = EventDriveDisconnect
-		slog.Info("drive: disconnected", "drive_index", idx, "device", devicePath)
+		slog.Info("drive: disconnected", "drive_index", idx, "device", device)
+		m.forget(idx, device)
 	} else {
-		slog.Info("drive: disc removed; stopping work on it", "drive_index", idx, "device", devicePath,
-			"disc_name", prev, "status", reading.String())
+		slog.Info("drive: disc removed; stopping work on it", "drive_index", idx, "device", device,
+			"disc_name", d.DiscName(), "status", reading.String())
+		m.mu.Lock()
+		m.cancelIdentifyLocked(idx)
+		delete(m.awaiting, idx)
+		m.mu.Unlock()
+		m.state.Leave(idx, "the drive's status: "+reading.String())
 	}
 	m.dispatch([]DriveEvent{{
-		Type: evType, DriveIndex: idx, DiscName: prev, State: dsm.State(), DevicePath: devicePath,
+		Type: evType, DriveIndex: idx, DiscName: d.DiscName(), State: drivestate.Empty, DevicePath: device,
 	}})
 }
 
@@ -822,29 +790,16 @@ func (m *Manager) dispatch(events []DriveEvent) {
 	}
 }
 
-// GetDrive returns the DriveStateMachine for the given index, or nil.
-func (m *Manager) GetDrive(index int) *DriveStateMachine {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.drives[index]
+// GetDrive returns drive index's record as it is now, or nil.
+func (m *Manager) GetDrive(index int) *drivestate.Drive {
+	if d, ok := m.state.Get(index); ok {
+		return &d
+	}
+	return nil
 }
 
-// GetAllDrives returns all tracked drives sorted by device path.
-func (m *Manager) GetAllDrives() []*DriveStateMachine {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	result := make([]*DriveStateMachine, 0, len(m.drives))
-	for _, dsm := range m.drives {
-		result = append(result, dsm)
-	}
-	slices.SortFunc(result, func(a, b *DriveStateMachine) int {
-		switch {
-		case a.DevicePath() < b.DevicePath():
-			return -1
-		case a.DevicePath() > b.DevicePath():
-			return 1
-		}
-		return 0
-	})
-	return result
+// GetAllDrives returns every tracked drive's record as it is now, by index.
+func (m *Manager) GetAllDrives() []drivestate.Drive {
+	all, _ := m.state.All()
+	return all
 }

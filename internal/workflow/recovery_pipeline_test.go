@@ -130,6 +130,7 @@ func setupPipeline(t *testing.T) (*Orchestrator, *selectionRecordingExecutor, st
 			return discRoot, func() {}, nil
 		}),
 	})
+	orch.InjectDisc(0, "")
 
 	return orch, exec, output
 }

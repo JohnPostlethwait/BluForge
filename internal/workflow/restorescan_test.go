@@ -57,6 +57,7 @@ func TestScanUsesRestoredBackupInsteadOfRebackingUp(t *testing.T) {
 			return discRoot, func() {}, nil
 		}),
 	})
+	orch.InjectDisc(1, "STRANGER_THINGS")
 	orch.SetOutputDir(output)
 
 	if err := orch.RestoreBackups(); err != nil {

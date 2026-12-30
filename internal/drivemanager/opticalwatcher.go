@@ -46,6 +46,8 @@ type watchState struct {
 	// when nothing is pending.
 	pending      DriveStatus
 	pendingSince time.Time
+	// since is when confirmed was first read.
+	since time.Time
 }
 
 func newOpticalWatcher(now func() time.Time, confirmFor time.Duration) *opticalWatcher {
@@ -92,7 +94,7 @@ func (w *opticalWatcher) observe(devicePath string, reading DriveStatus) MediaTr
 	st, ok := w.states[devicePath]
 	if !ok {
 		// First decisive reading is the baseline; a transition needs a prior.
-		w.states[devicePath] = &watchState{confirmed: reading, pending: StatusUnknown}
+		w.states[devicePath] = &watchState{confirmed: reading, pending: StatusUnknown, since: w.now()}
 		return MediaNoChange
 	}
 
@@ -111,6 +113,7 @@ func (w *opticalWatcher) observe(devicePath string, reading DriveStatus) MediaTr
 	}
 
 	from := st.confirmed
+	st.since = st.pendingSince
 	st.confirmed = reading
 	st.pending = StatusUnknown
 	switch {
@@ -121,4 +124,17 @@ func (w *opticalWatcher) observe(devicePath string, reading DriveStatus) MediaTr
 	default:
 		return MediaNoChange
 	}
+}
+
+// settled reports whether the drive has a disc by its confirmed reading, and
+// whether that reading has stood for the confirm window with nothing
+// contradicting it.
+func (w *opticalWatcher) settled(devicePath string) (hasDisc, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := w.states[devicePath]
+	if st == nil || st.pending != StatusUnknown || w.now().Sub(st.since) < w.confirmFor {
+		return false, false
+	}
+	return present(st.confirmed), true
 }

@@ -137,7 +137,8 @@ internal/
   config/                    YAML + env var configuration
   db/                        SQLite store (jobs, mappings, cache)
   discdb/                    TheDiscDB GraphQL client, caching, disc matching
-  drivemanager/              Drive polling and disc detection state machine
+  drivestate/                The one record of what each drive holds and is doing
+  drivemanager/              Drive watching and disc detection
   makemkv/                   MakeMKV CLI wrapper and output parser
   organizer/                 Path templating and atomic file moves
   ripper/                    Rip job engine with concurrent execution

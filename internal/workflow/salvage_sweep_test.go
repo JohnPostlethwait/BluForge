@@ -71,6 +71,7 @@ func TestAnUnfinishedSalvageIsNotOfferedAsRippable(t *testing.T) {
 // A finished recovery still restores as rippable, as it always did.
 func TestAFinishedBackupIsStillRestored(t *testing.T) {
 	orch, store, outputDir := setupOrchestratorWithScanner(t, &mockDriveExecutor{})
+	orch.InjectDisc(0, "DEADPOOL")
 	orch.outputDir = outputDir
 
 	dir := filepath.Join(outputDir, ScratchDirName, "DEADPOOL-abcd1234")

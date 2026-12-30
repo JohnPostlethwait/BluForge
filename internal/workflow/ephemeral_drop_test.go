@@ -9,7 +9,7 @@ import (
 // stops a live filesystem on absent media wedging the drive — but it also makes
 // those links dangle.
 //
-// SetDriveDisc un-retires a record when the same disc label comes back, so
+// InjectDisc un-retires a record when the same disc label comes back, so
 // without this the drive would go straight back to reading a link tree whose
 // mount is gone. A copy on disk does not depend on the mount and is kept.
 func TestDroppingEphemeralRecoveriesLeavesRealCopiesAlone(t *testing.T) {

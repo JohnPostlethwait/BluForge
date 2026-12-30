@@ -14,6 +14,7 @@ import (
 // and stopping there sent them back to the beginning to do all of it again.
 func TestSalvageRipsWhatWasAlreadyChosen(t *testing.T) {
 	orch, store, outputDir := setupOrchestratorWithScanner(t, &mockDriveExecutor{})
+	orch.InjectDisc(1, "RAMBO_DISC2")
 	orch.outputDir = outputDir
 
 	opts := &makemkv.SelectionOpts{AudioLangs: []string{"eng"}, SubtitleLangs: []string{"eng"}}
@@ -32,7 +33,7 @@ func TestSalvageRipsWhatWasAlreadyChosen(t *testing.T) {
 		t.Fatalf("CreateJob: %v", err)
 	}
 
-	if n := orch.ripAfterSalvage(1, "RAMBO_DISC2", outputDir); n != 1 {
+	if n := orch.ripAfterSalvage(1, "RAMBO_DISC2", outputDir, nil); n != 1 {
 		// The count comes from what the store hands back, so when it is wrong
 		// the store is the thing worth seeing — a read that errored under load
 		// looks identical to a disc with nothing waiting.
@@ -79,7 +80,7 @@ func TestSalvageRipsNothingWhenNothingFailed(t *testing.T) {
 	orch, _, outputDir := setupOrchestratorWithScanner(t, &mockDriveExecutor{})
 	orch.outputDir = outputDir
 
-	if n := orch.ripAfterSalvage(0, "SOME_DISC", outputDir); n != 0 {
+	if n := orch.ripAfterSalvage(0, "SOME_DISC", outputDir, nil); n != 0 {
 		t.Errorf("submitted %d rips for a disc with no failures, want 0", n)
 	}
 }
@@ -97,7 +98,7 @@ func TestSalvageOnlyRipsTheDiscItSalvaged(t *testing.T) {
 		t.Fatalf("CreateJob: %v", err)
 	}
 
-	if n := orch.ripAfterSalvage(0, "RAMBO_DISC2", outputDir); n != 0 {
+	if n := orch.ripAfterSalvage(0, "RAMBO_DISC2", outputDir, nil); n != 0 {
 		t.Errorf("submitted %d rips from another disc's failures, want 0", n)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
 
@@ -36,15 +37,10 @@ type ScanStatus struct {
 	LastStartedAt time.Time `json:"lastStartedAt"`
 }
 
-// scanOutcome is how one scan ended.
-type scanOutcome struct {
-	phase     string
-	message   string
-	startedAt time.Time
-}
-
-// scanState tracks one in-flight scan.
+// scanState paces one running scan's narration.
 type scanState struct {
+	// handle is the scan's entry in the drive's record.
+	handle    *drivestate.Handle
 	startedAt time.Time
 	operation string
 	// lastBroadcast throttles narration. A damaged disc emits a message per
@@ -89,8 +85,8 @@ func (o *Orchestrator) startScan(driveIndex int, force bool) error {
 	if o.scanner == nil {
 		return errors.New("no scanner configured")
 	}
-	if !o.beginScan(driveIndex) {
-		return ErrScanInProgress
+	if err := o.beginScan(driveIndex); err != nil {
+		return err
 	}
 
 	go func() {
@@ -150,8 +146,10 @@ func (o *Orchestrator) runScan(ctx context.Context, driveIndex int, force bool) 
 // narrating; this waits behind it on the per-drive lock inside scanDisc and
 // takes its result.
 func (o *Orchestrator) ScanNarrated(ctx context.Context, driveIndex int, force bool) (*makemkv.DiscScan, error) {
-	if !o.beginScan(driveIndex) {
+	if err := o.beginScan(driveIndex); errors.Is(err, ErrScanInProgress) {
 		return o.scanDisc(ctx, driveIndex, force)
+	} else if err != nil {
+		return nil, err
 	}
 	defer o.endScan(driveIndex) // safety net; runScan releases it itself
 	return o.runScan(ctx, driveIndex, force)
@@ -199,6 +197,7 @@ func (o *Orchestrator) scanProgressFn(driveIndex int) func(makemkv.Event) {
 		if due {
 			st.lastBroadcast = time.Now()
 		}
+		st.handle.Operation(operation)
 		payload := scanPayload(driveIndex, "scanning", operation, "", st.startedAt)
 		o.scanMu.Unlock()
 
@@ -208,49 +207,53 @@ func (o *Orchestrator) scanProgressFn(driveIndex int) func(makemkv.Event) {
 	}
 }
 
-// beginScan claims the scan slot for a drive, returning false when one is
-// already running. A scan that looks stuck invites another click, and a second
+// beginScan records a scan starting on a drive. ErrScanInProgress when one is
+// already running: a scan that looks stuck invites another click, and a second
 // makemkvcon would only queue behind the first.
-func (o *Orchestrator) beginScan(driveIndex int) bool {
+func (o *Orchestrator) beginScan(driveIndex int) error {
+	const starting = "Starting"
+	h, err := o.drives.Begin(driveIndex, drivestate.Request{Kind: drivestate.Scan, Operation: starting})
+	if errors.Is(err, drivestate.ErrBusy) {
+		return ErrScanInProgress
+	}
+	if err != nil {
+		return err
+	}
+	st := &scanState{handle: h, startedAt: h.StartedAt, operation: starting}
 	o.scanMu.Lock()
 	if o.scanning == nil {
 		o.scanning = make(map[int]*scanState)
 	}
-	if o.scanning[driveIndex] != nil {
-		o.scanMu.Unlock()
-		return false
-	}
-	st := &scanState{startedAt: time.Now(), operation: "Starting"}
 	o.scanning[driveIndex] = st
 	payload := scanPayload(driveIndex, "scanning", st.operation, "", st.startedAt)
 	o.scanMu.Unlock()
 
 	o.emit(payload)
-	return true
+	return nil
 }
 
-// endScan clears the slot. It runs before the terminal event is broadcast, so a
-// client that acts on "done" immediately does not find a scan still running.
-func (o *Orchestrator) endScan(driveIndex int) {
-	o.scanMu.Lock()
-	delete(o.scanning, driveIndex)
-	o.scanMu.Unlock()
-}
-
-// finishScan clears the slot and records how the scan ended, in one step, so
-// ScanStatus never reports a scan that is neither running nor finished.
-func (o *Orchestrator) finishScan(driveIndex int, phase, message string) {
+// takeScan removes and returns a drive's narration, or nil.
+func (o *Orchestrator) takeScan(driveIndex int) *scanState {
 	o.scanMu.Lock()
 	defer o.scanMu.Unlock()
-	var startedAt time.Time
-	if st := o.scanning[driveIndex]; st != nil {
-		startedAt = st.startedAt
-	}
+	st := o.scanning[driveIndex]
 	delete(o.scanning, driveIndex)
-	if o.scanLast == nil {
-		o.scanLast = make(map[int]scanOutcome)
+	return st
+}
+
+// endScan ends a scan that did not finish by itself. Harmless after finishScan.
+func (o *Orchestrator) endScan(driveIndex int) {
+	if st := o.takeScan(driveIndex); st != nil {
+		st.handle.End()
 	}
-	o.scanLast[driveIndex] = scanOutcome{phase: phase, message: message, startedAt: startedAt}
+}
+
+// finishScan ends a scan and records how it ended, in one step, so ScanStatus
+// never reports a scan that is neither running nor finished.
+func (o *Orchestrator) finishScan(driveIndex int, phase, message string) {
+	if st := o.takeScan(driveIndex); st != nil {
+		st.handle.EndScan(phase, message)
+	}
 }
 
 // registerScanCancel records the cancel for a drive's running scan. Scans
@@ -289,18 +292,17 @@ func (o *Orchestrator) CancelScan(driveIndex int) {
 // delivered once and never replayed, so the page has to be able to ask rather
 // than wait for one that already happened.
 func (o *Orchestrator) ScanStatus(driveIndex int) ScanStatus {
-	o.scanMu.Lock()
-	defer o.scanMu.Unlock()
-	last := o.scanLast[driveIndex]
+	d, _ := o.drives.Get(driveIndex)
+	last := d.LastScan()
 	status := ScanStatus{
-		LastPhase:     last.phase,
-		LastMessage:   last.message,
-		LastStartedAt: last.startedAt,
+		LastPhase:     last.Phase,
+		LastMessage:   last.Message,
+		LastStartedAt: last.StartedAt,
 	}
-	if st := o.scanning[driveIndex]; st != nil {
+	if w, ok := d.Work(drivestate.Scan); ok {
 		status.Active = true
-		status.Operation = st.operation
-		status.StartedAt = st.startedAt
+		status.Operation = w.Operation
+		status.StartedAt = w.StartedAt
 	}
 	return status
 }

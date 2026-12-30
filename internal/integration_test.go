@@ -264,6 +264,7 @@ func TestFullPipeline_ManualRip(t *testing.T) {
 		OnBroadcast: func(string, string) {},
 		Scanner:   exec,
 	})
+	orch.InjectDisc(0, "")
 
 	params := workflow.ManualRipParams{
 		DriveIndex:  0,
@@ -343,6 +344,7 @@ func TestFullPipeline_AutoRip_Unmatched(t *testing.T) {
 		OnBroadcast: func(string, string) {},
 		Scanner:   exec,
 	})
+	orch.InjectDisc(0, "")
 
 	cfg := workflow.AutoRipConfig{
 		OutputDir:       t.TempDir(),

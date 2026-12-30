@@ -15,7 +15,7 @@ func TestScanDisc_CachesResult(t *testing.T) {
 		t.Fatalf("ScanDisc: %v", err)
 	}
 
-	cached := orch.CachedScan(0, "DEADPOOL_2")
+	cached := orch.GetCachedScanByDrive(0)
 	if cached == nil {
 		t.Fatal("expected cached scan to be non-nil")
 	}
@@ -27,7 +27,7 @@ func TestScanDisc_CachesResult(t *testing.T) {
 func TestCachedScan_Miss(t *testing.T) {
 	orch, _, _ := setupOrchestratorWithScanner(t, &mockDriveExecutor{})
 
-	cached := orch.CachedScan(5, "NONEXISTENT")
+	cached := orch.GetCachedScanByDrive(5)
 	if cached != nil {
 		t.Errorf("expected nil for cache miss, got %+v", cached)
 	}
@@ -67,7 +67,7 @@ func TestInvalidateScan_ClearsCache(t *testing.T) {
 
 	orch.InvalidateScan(0)
 
-	if cached := orch.CachedScan(0, "DEADPOOL_2"); cached != nil {
+	if cached := orch.GetCachedScanByDrive(0); cached != nil {
 		t.Errorf("expected CachedScan to return nil after invalidation, got %+v", cached)
 	}
 	if cached := orch.GetCachedScanByDrive(0); cached != nil {

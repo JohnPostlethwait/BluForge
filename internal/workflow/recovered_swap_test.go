@@ -37,13 +37,10 @@ func bindCopy(o *Orchestrator, driveIndex int, dir string, labels ...string) {
 }
 
 func isRetired(o *Orchestrator, driveIndex int) bool {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	rec, ok := o.recovered[driveIndex]
-	return ok && rec.retired
+	return o.currentRecovered(driveIndex) == nil
 }
 
-// A repaired copy is bound to a drive index, and SetDriveDisc only unbinds it
+// A repaired copy is bound to a drive index, and InjectDisc only unbinds it
 // when the volume label differs. Both discs of a two-disc set answer to one
 // label, so swapping them left the drive reading the first disc's copy — and
 // ScanDisc consults the copy before the cache, so nothing downstream could
@@ -62,7 +59,7 @@ func TestASameLabelSwapUnbindsTheRepairedCopy(t *testing.T) {
 	orch, _, _ := setupOrchestratorWithScanner(t, scanner)
 	orch.holder = holderFor(func(string) (string, func(), error) { return bonusInDrive, func() {}, nil })
 	bindCopy(orch, 0, copyOfMain, "PERFECT_BLUE")
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 
 	if _, err := orch.RescanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("rescan: %v", err)
@@ -89,7 +86,7 @@ func TestTheDiscACopyWasMadeFromIsStillReadFromTheCopy(t *testing.T) {
 	orch.holder = holderFor(func(string) (string, func(), error) { return sameDiscInDrive, func() {}, nil })
 	orch.InjectCachedScan(0, discNamed("PERFECT_BLUE", "00800.mpls", "00801.mpls"))
 	bindCopy(orch, 0, copyOfDisc, "PERFECT_BLUE")
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("scan: %v", err)
@@ -114,7 +111,7 @@ func TestAnUnreadableDiscLeavesTheCopyBound(t *testing.T) {
 	orch.holder = holderFor(func(string) (string, func(), error) { return "", func() {}, os.ErrNotExist })
 	orch.InjectCachedScan(0, discNamed("PERFECT_BLUE", "00800.mpls"))
 	bindCopy(orch, 0, copyOfDisc, "PERFECT_BLUE")
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("scan: %v", err)

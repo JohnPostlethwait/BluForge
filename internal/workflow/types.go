@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/ripper"
 )
@@ -31,7 +32,10 @@ type TitleSelection struct {
 
 // ManualRipParams holds everything needed to initiate a manual rip from the UI.
 type ManualRipParams struct {
-	DriveIndex      int
+	DriveIndex int
+	// Load is the disc the titles were chosen from. The rip is refused if it is
+	// no longer in the drive. 0 takes whichever disc is there.
+	Load            drivestate.LoadID
 	DiscName        string
 	DiscKey         string
 	Titles          []TitleSelection
@@ -47,6 +51,17 @@ type ManualRipParams struct {
 	// SelectionOpts holds disc-level track selection criteria (audio/subtitle
 	// language filtering). Nil means use makemkvcon defaults.
 	SelectionOpts *makemkv.SelectionOpts
+	// copy is the repaired copy to read, when the caller has just made it.
+	// Otherwise the drive's current one is used, if it has one.
+	copy *recoveredDisc
+}
+
+// salvageNote describes the damage the rip's source carries, or "".
+func (p ManualRipParams) salvageNote() string {
+	if p.copy == nil {
+		return ""
+	}
+	return p.copy.salvageNote
 }
 
 // AutoRipConfig holds config values snapshotted at event time.

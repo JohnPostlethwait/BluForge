@@ -5,43 +5,32 @@ import (
 	"testing"
 )
 
-// A disc swap produces an insert, not an eject: an eject is only believed after
-// the drive reports empty for a continuous 30 seconds, which taking one disc
-// out and putting the next in never reaches. The page reset everything it knew
-// on eject and nothing at all on insert, so ripping one film and loading the
-// next left the new disc's page showing the previous film's match and titles.
-func TestDriveDetailResetsOnDiscInsert(t *testing.T) {
+// What a page knows about a disc belongs to that disc. The page finds out that
+// the disc has changed from its load, not from its name or from which event came:
+// two discs of a set share a name, and an event can be missed.
+func TestDriveDetailResetsWhenTheLoadChanges(t *testing.T) {
 	html := renderDriveDetail(t)
 
-	if !strings.Contains(html, "'disc_inserted'") {
-		t.Error("the drive page does not react to disc_inserted at all; " +
-			"a swap leaves the previous disc's match on screen")
+	fn := strings.Index(html, "function applyDrive(")
+	if fn < 0 {
+		t.Fatal("applyDrive is not defined")
 	}
-}
-
-// Both events mean the disc this page describes is gone, so both have to clear
-// the same state. Sharing one reset is what stops them drifting apart — which
-// is how insert came to clear nothing while eject cleared twelve fields.
-func TestDriveDetailUsesOneResetForBothDiscEvents(t *testing.T) {
-	html := renderDriveDetail(t)
-
-	handler := strings.Index(html, "evtSource.on('drive-event'")
-	if handler < 0 {
-		t.Fatal("no drive-event handler on the drive page")
-	}
-	body := html[handler:]
-	if end := strings.Index(body, "evtSource.on('disc_recovery'"); end > 0 {
+	body := html[fn:]
+	if end := strings.Index(body, "\n}"); end > 0 {
 		body = body[:end]
 	}
-
-	if !strings.Contains(body, "'disc_ejected'") || !strings.Contains(body, "'disc_inserted'") {
-		t.Error("the drive-event handler does not act on both disc_ejected and disc_inserted")
+	for _, want := range []string{
+		"if (version < store.version) return",
+		"d.load !== store.load",
+		"if (swapped) resetForNewDisc(",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("applyDrive does not do %q", want)
+		}
 	}
-	if !strings.Contains(body, "resetForNewDisc(") {
-		t.Error("the drive-event handler does not run the shared reset")
-	}
-	if !strings.Contains(html, "function resetForNewDisc(") {
-		t.Error("resetForNewDisc is not defined")
+	// The live event and the resync both go through it.
+	if n := strings.Count(html, "applyDrive("); n != 3 {
+		t.Errorf("applyDrive appears %d times, want its definition and two callers", n)
 	}
 }
 

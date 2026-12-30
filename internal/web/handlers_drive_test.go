@@ -295,6 +295,7 @@ func TestHandleDriveDetail_ActiveRipSetsStoreFields(t *testing.T) {
 	// blockingRipExecutor is defined in handlers_activity_test.go (same package).
 	blocker := &blockingRipExecutor{block: make(chan struct{})}
 	engine := ripper.NewEngine(blocker)
+	engine.UseDrives(mgr.State())
 
 	tmpDir := t.TempDir()
 	job1 := ripper.NewJob(0, 0, "THE_BFG", tmpDir+"/out1")

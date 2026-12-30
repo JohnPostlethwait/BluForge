@@ -56,7 +56,8 @@ Self-hosted web app orchestrating Blu-ray/DVD ripping via the MakeMKV CLI, with 
 | Package | Role |
 |---------|------|
 | `internal/drives` | Sole owner of every drive: per-drive holds (`Broker.Do`), sysfs discovery, status ioctl, mounts and ddrescue through a held `*Drive` |
-| `internal/drivemanager` | Per-drive state from sysfs, the eject watcher, per-drive identify |
+| `internal/drivestate` | The one record of every drive: its disc (by load ID; the name is only a label) and the work running on it. Every change goes through `Store`; keep no other copy of drive state |
+| `internal/drivemanager` | Watches the drives (sysfs, the eject watcher, per-drive identify) and records what it finds in `drivestate` |
 | `internal/makemkv` | Wraps `makemkvcon` (called only via `internal/drives`); parses robot-mode output; MPLS language enrichment |
 | `internal/mpls` | Parses Blu-ray MPLS playlists for stream languages and codecs |
 | `internal/discdb` | TheDiscDB client with SQLite cache; title matching and release scoring |

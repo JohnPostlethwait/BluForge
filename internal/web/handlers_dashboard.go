@@ -7,76 +7,58 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/ripper"
 	"github.com/johnpostlethwait/bluforge/templates"
 )
 
-// DriveListJSON describes every known drive for the dashboard.
-//
-// The page render and the drive-update SSE event both need this, and they used
-// to build it separately. The SSE copy set only index, name, disc and state,
-// leaving RipProgress and WorkflowStep at their zero values — which the page
-// reads as "ripping, at 0%" and "no disc". Every insert or eject therefore
-// rewrote every card on the dashboard, blanking the progress of a rip running
-// on a completely different drive. One builder is what keeps the two in step.
-func (s *Server) DriveListJSON() []DriveJSON {
-	drives := s.driveMgr.GetAllDrives()
-
-	// Build active job lookup for per-drive progress.
-	activeByDrive := make(map[int]int) // driveIndex -> progress
-	if s.ripEngine != nil {
-		for _, j := range s.ripEngine.ActiveJobs() {
-			snap := j.Snapshot()
-			activeByDrive[snap.DriveIndex] = snap.Progress
-		}
-	}
-
+// DriveListJSON describes every drive, with the version of the record it was
+// read from. The dashboard, its events and its resync all come from here, and
+// everything in it comes from the one record of the drives, read once: the page
+// shows it and works nothing out for itself.
+func (s *Server) DriveListJSON() ([]DriveJSON, int64) {
+	drives, version := s.driveMgr.State().All()
 	driveList := make([]DriveJSON, 0, len(drives))
-	for _, dsm := range drives {
-		idx := dsm.Index()
+	for _, d := range drives {
 		dj := DriveJSON{
-			Index:        idx,
-			Name:         dsm.DriveName(),
-			DiscName:     dsm.DiscName(),
-			State:        string(dsm.State()),
-			RipProgress:  -1,
-			WorkflowStep: 0,
+			Index:       d.Index(),
+			Name:        d.DriveName(),
+			DiscName:    d.DiscName(),
+			DiscText:    d.DiscText(),
+			Load:        d.Load(),
+			State:       string(d.State()),
+			RipProgress: -1,
 		}
-
-		// Compute workflow step for this drive.
-		if dsm.DiscName() != "" {
-			dj.WorkflowStep = 1 // has disc, at least step 1
-			if session, ok := s.driveSessions.Snapshot(idx); ok {
-				if len(session.SearchResults) > 0 {
-					dj.WorkflowStep = 2
-				}
-				if session.ReleaseID != "" {
-					dj.WorkflowStep = 3
-				}
-			}
-			if s.orchestrator != nil {
-				if scan := s.orchestrator.GetCachedScanByDrive(idx); scan != nil {
-					if dj.WorkflowStep < 4 {
-						dj.WorkflowStep = 4
-					}
-				}
-			}
-		}
-
-		if progress, ok := activeByDrive[idx]; ok {
-			dj.RipProgress = progress
+		if rip, ok := d.Work(drivestate.Rip); ok {
+			dj.RipProgress = max(rip.Progress, 0)
 			dj.WorkflowStep = 5
+		} else if d.HasDisc() && d.State() != drivestate.Reading {
+			dj.WorkflowStep = s.workflowStep(d)
 		}
-
 		driveList = append(driveList, dj)
 	}
+	return driveList, version
+}
 
-	return driveList
+// workflowStep is how far the user has got with the disc in a drive.
+func (s *Server) workflowStep(d drivestate.Drive) int {
+	if s.orchestrator != nil && s.orchestrator.GetCachedScanByDrive(d.Index()) != nil {
+		return 4
+	}
+	if session, ok := s.sessionFor(d); ok {
+		if session.ReleaseID != "" {
+			return 3
+		}
+		if len(session.SearchResults) > 0 {
+			return 2
+		}
+	}
+	return 1
 }
 
 // handleDashboard renders the dashboard with Alpine.js store data.
 func (s *Server) handleDashboard(c echo.Context) error {
-	driveList := s.DriveListJSON()
+	driveList, version := s.DriveListJSON()
 
 	var activeJobs []*ripper.Job
 	var queuedJobs []*ripper.Job
@@ -111,6 +93,7 @@ func (s *Server) handleDashboard(c echo.Context) error {
 
 	storeData := DrivesStoreJSON{
 		Ready:          s.driveMgr.Ready(),
+		Version:        version,
 		List:           driveList,
 		ActiveCount:    len(activeJobs),
 		QueuedCount:    len(queuedJobs),

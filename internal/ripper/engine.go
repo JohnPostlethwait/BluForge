@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
 
@@ -38,6 +39,8 @@ type Engine struct {
 	// out of the database. Its own lock: it is read by page requests while a
 	// rip goroutine writes it.
 	failures *recentFailures
+	// drives is where each rip is recorded before it runs. See UseDrives.
+	drives *drivestate.Store
 }
 
 // NewEngine creates a new Engine with the given RipExecutor.
@@ -48,6 +51,29 @@ func NewEngine(executor RipExecutor) *Engine {
 		queued:   make(map[int][]*Job),
 		failures: newRecentFailures(),
 	}
+}
+
+// UseDrives records rips in store. A rip then starts only if the disc it was
+// chosen from is still in the drive. Call it before the first Submit.
+func (e *Engine) UseDrives(store *drivestate.Store) { e.drives = store }
+
+// Drives is the record rips are kept in, or nil.
+func (e *Engine) Drives() *drivestate.Store { return e.drives }
+
+// beginOnDrive records job on its drive, or says why it cannot run there. The
+// returned handle is nil, and harmless, when there is no record to keep.
+func (e *Engine) beginOnDrive(job *Job, cancel context.CancelFunc) (*drivestate.Handle, error) {
+	if e.drives == nil {
+		return nil, nil
+	}
+	h, err := e.drives.Begin(job.DriveIndex, drivestate.Request{
+		Kind: drivestate.Rip, Load: job.Load, FromCopy: job.Source.Detached,
+		Label: job.DiscName, Cancel: cancel,
+	})
+	if errors.Is(err, drivestate.ErrNoDrive) && job.Source.Detached {
+		return nil, nil // the drive was unplugged; the copy is still on disk
+	}
+	return h, err
 }
 
 // OnUpdate registers a callback invoked whenever a job changes state or progress.
@@ -308,11 +334,20 @@ func (e *Engine) run(job *Job) {
 	job.mu.Unlock()
 	defer cancel()
 
+	onDrive, err := e.beginOnDrive(job, cancel)
+	defer onDrive.End() // ended below, before the next job; this is for a panic
+
 	job.Start()
 	e.notify(job)
 
-	if job.OnStart != nil {
-		if err := job.OnStart(job); err != nil {
+	if err != nil || job.OnStart != nil {
+		if err == nil {
+			err = job.OnStart(job)
+		}
+		if err != nil {
+			slog.Error("rip: could not start", "job_id", job.ID, "drive", job.DriveIndex,
+				"disc", job.DiscName, "title_index", job.TitleIndex, "error", err)
+			onDrive.End()
 			job.Fail(err.Error())
 			// Remove from active map and drain queue so subsequent jobs aren't blocked.
 			e.mu.Lock()
@@ -356,7 +391,7 @@ func (e *Engine) run(job *Job) {
 	var lastPct int
 	var lastReadErrorNotify time.Time
 	var openFailed bool
-	err := ripWithRetry(ctx, e.executor, job, func(ev makemkv.Event) {
+	err = ripWithRetry(ctx, e.executor, job, func(ev makemkv.Event) {
 		capture.Observe(ev)
 
 		if ev.Type == "MSG" && ev.Message != nil && ev.Message.Code == makemkv.MsgFailedToOpenDisc {
@@ -397,6 +432,7 @@ func (e *Engine) run(job *Job) {
 				if pct > lastPct {
 					lastPct = pct
 					job.UpdateProgress(pct)
+					onDrive.Progress(pct)
 					e.notify(job)
 				}
 			}
@@ -449,6 +485,9 @@ func (e *Engine) run(job *Job) {
 		job.SetStatus(StatusOrganizing)
 		e.notify(job)
 	}
+
+	// The drive is done with; moving the file does not use it.
+	onDrive.End()
 
 	// Remove from active map and start next queued job.
 	e.mu.Lock()

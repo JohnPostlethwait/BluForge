@@ -38,7 +38,7 @@ func driveStoreFor(t *testing.T, discName, copyOf string) DriveStoreJSON {
 
 	srv := newTestServer(t, mgr)
 	srv.store = store
-	srv.orchestrator = workflow.NewOrchestrator(workflow.OrchestratorDeps{Store: store})
+	srv.orchestrator = workflow.NewOrchestrator(workflow.OrchestratorDeps{Store: store, Drives: mgr.State()})
 
 	// A restart restores the copy against the drive it was made on, with no
 	// disc event having fired yet.

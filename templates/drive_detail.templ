@@ -64,26 +64,10 @@ document.addEventListener('alpine:init', () => {
 	// The stream is a live hint; openEvents resyncs whenever it drops or stalls.
 	const evtSource = openEvents(resyncDriveState)
 
-	evtSource.on('drive-event', (e) => {
+	evtSource.on('drive-update', (e) => {
 		const update = JSON.parse(e.data)
-		const store = Alpine.store('drive')
-		if (update.DriveIndex !== store.driveIndex) return
-
-		store.state = update.State
-		store.discName = update.DiscName
-
-		// Both events mean the disc this page was describing is no longer the
-		// disc in the drive, and both have to drop everything bound to it.
-		//
-		// Insert used to do nothing here, and insert is the event an ordinary
-		// swap actually produces: an eject is only believed after the drive
-		// reports empty for a continuous 30 seconds, which taking one disc out
-		// and putting the next in never reaches. So ripping Akira and loading
-		// the next disc left "Matched: Akira (1988)" on the new disc's page,
-		// with its titles still listed underneath.
-		if (update.Type === 'disc_ejected' || update.Type === 'disc_inserted') {
-			resetForNewDisc(update.DiscName || '')
-		}
+		const drive = update.list.find(d => d.index === Alpine.store('drive').driveIndex)
+		applyDrive(update.version, drive || { state: 'empty', load: 0, discName: '', discText: 'Drive not found' })
 	})
 
 	// Recovery for a disc with a spurious AACS directory runs automatically and
@@ -142,6 +126,25 @@ document.addEventListener('alpine:init', () => {
 		store.activeJobCount = _ripJobIDs.size
 	})
 })
+
+// applyDrive takes the server's record of this drive, unless this page already
+// has a newer one.
+//
+// The load identifies the disc. When it changes, the disc this page was
+// describing is gone, whatever the new one is called, and everything bound to it
+// goes too.
+function applyDrive(version, d) {
+	const store = Alpine.store('drive')
+	if (version < store.version) return
+	const swapped = d.load !== store.load
+	store.version = version
+	store.load = d.load
+	store.state = d.state
+	store.discText = d.discText
+	if (d.discName && !store.discName && !store.searchQuery) store.searchQuery = d.discName
+	store.discName = d.discName
+	if (swapped) resetForNewDisc(d.discName || '')
+}
 
 function goToStep(step) {
 	Alpine.store('drive').currentStep = step
@@ -223,8 +226,7 @@ async function resyncDriveState() {
 		if (!resp.ok) return
 		const s = await resp.json()
 
-		store.state = s.state
-		store.discName = s.discName
+		applyDrive(s.version, s)
 		store.ripActive = s.ripActive
 		store.activeJobCount = s.activeJobCount
 		store.hasBackup = s.hasBackup
@@ -783,7 +785,7 @@ function cachedScanAge() {
 		</div>
 
 		<!-- Disc name subtitle -->
-		<p class="text-secondary" style="margin-top: -1rem; margin-bottom: 1.5rem;" x-data x-text="$store.drive.discName || ($store.drive.state === 'empty' || $store.drive.state === 'reading' ? '' : 'Disc with no name')"></p>
+		<p class="text-secondary" style="margin-top: -1rem; margin-bottom: 1.5rem;" x-data x-text="$store.drive.discText"></p>
 
 		<!-- Empty drive message -->
 		<div x-data x-show="$store.drive.state === 'empty'" x-cloak class="card">
@@ -1427,6 +1429,7 @@ function cachedScanAge() {
 						<form method="POST" action={ templ.SafeURL(fmt.Sprintf("/drives/%d/rip", data.DriveIndex)) }>
 							<input type="hidden" name="_csrf" value={ data.CSRFToken }/>
 							<input type="hidden" name="disc_name" x-bind:value="$store.drive.discName"/>
+							<input type="hidden" name="load" x-bind:value="$store.drive.load"/>
 							<input type="hidden" name="media_item_id"
 								x-bind:value="$store.drive.selectedRelease ? $store.drive.selectedRelease.mediaItemID : ''"/>
 							<input type="hidden" name="release_id"

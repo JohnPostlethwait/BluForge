@@ -24,36 +24,23 @@ document.addEventListener('alpine:init', () => {
 
 	evtSource.on('drive-update', (e) => {
 		const update = JSON.parse(e.data)
-		Alpine.store('drives').ready = update.ready
-		Alpine.store('drives').list = update.list
+		const store = Alpine.store('drives')
+		// Events can arrive out of order. The version says which is newer.
+		if (update.version < store.version) return
+		store.version = update.version
+		store.ready = update.ready
+		store.list = update.list
 	})
 
+	const startedJobs = new Set()
 	evtSource.on('rip-update', (e) => {
+		// The cards come from drive-update. This only says when the counters and
+		// the recent jobs have changed, and the server computes those.
 		const job = JSON.parse(e.data)
-		const store = Alpine.store('drives')
-		const drive = store.list.find(d => d.index === job.DriveIndex)
-		if (drive) {
-			// The card responds at once; the counters come from the server.
-			//
-			// They used to be arithmetic on events, and the arithmetic was
-			// wrong in ways that only drift further apart the longer the page
-			// stays open: completedToday counted a failed rip as one completed,
-			// and queuedCount was decremented on every terminal event whether
-			// or not the job had ever been queued — a single-title rip, which
-			// never queues, still took one off. activeCount, meanwhile, counted
-			// drives rather than jobs.
-			//
-			// None of that needs deriving. The server computes all three from
-			// the engine and the database.
-			if (job.Status === 'completed' || job.Status === 'failed') {
-				drive.ripProgress = -1
-				drive.workflowStep = 4
-				resyncDrives()
-			} else {
-				drive.ripProgress = job.Progress
-				drive.workflowStep = 5
-			}
-		}
+		const done = job.Status === 'completed' || job.Status === 'failed'
+		if (done || !startedJobs.has(job.ID)) resyncDrives()
+		if (done) startedJobs.delete(job.ID)
+		else startedJobs.add(job.ID)
 	})
 
 	evtSource.on('contribution_available', (e) => {
@@ -78,8 +65,11 @@ async function resyncDrives() {
 		if (!resp.ok) return
 		const s = await resp.json()
 
-		store.ready = s.ready
-		store.list = s.list || []
+		if (s.version >= store.version) {
+			store.version = s.version
+			store.ready = s.ready
+			store.list = s.list || []
+		}
 		store.activeCount = s.activeCount
 		store.queuedCount = s.queuedCount
 		store.completedToday = s.completedToday
@@ -176,18 +166,7 @@ function stepLabel(n) { return stepLabels[n] || '' }
 							<span :class="'badge badge-' + drive.state" x-text="drive.state"></span>
 						</div>
 
-						<template x-if="drive.discName">
-							<p class="text-secondary" x-text="drive.discName"></p>
-						</template>
-						<template x-if="!drive.discName && drive.state === 'reading'">
-							<p class="text-muted">Reading the disc…</p>
-						</template>
-						<template x-if="!drive.discName && drive.state === 'empty'">
-							<p class="text-muted">No disc</p>
-						</template>
-						<template x-if="!drive.discName && drive.state !== 'empty' && drive.state !== 'reading'">
-							<p class="text-muted">Disc with no name</p>
-						</template>
+						<p :class="drive.discName ? 'text-secondary' : 'text-muted'" x-text="drive.discText"></p>
 
 						<!-- Workflow indicator + inline progress -->
 						<template x-if="drive.workflowStep > 0">

@@ -35,7 +35,7 @@ type activityJobJSON struct {
 	// it named the disc but not the drive. Empty for history rows.
 	DriveName  string `json:"driveName,omitempty"`
 	FinishedAt string `json:"finishedAt,omitempty"`
-	StartedAt   string `json:"startedAt,omitempty"`
+	StartedAt  string `json:"startedAt,omitempty"`
 	// SalvageNote explains damage a salvaged rip knowingly contains. Empty for
 	// an ordinary rip.
 	SalvageNote string `json:"salvageNote,omitempty"`
@@ -88,12 +88,12 @@ type activityStoreJSON struct {
 	// Salvage lets a page that just loaded, or reconnected, draw the salvage
 	// panel without having seen any events. A salvage runs for hours and can be
 	// quiet for minutes at a time.
-	Salvage   salvageStateJSON  `json:"salvage"`
-	Active    []activityJobJSON `json:"active"`
-	Pending   []activityJobJSON `json:"pending"`
-	History   []activityJobJSON `json:"history"`
-	Page      int               `json:"page"`
-	HasMore   bool              `json:"hasMore"`
+	Salvage salvageStateJSON  `json:"salvage"`
+	Active  []activityJobJSON `json:"active"`
+	Pending []activityJobJSON `json:"pending"`
+	History []activityJobJSON `json:"history"`
+	Page    int               `json:"page"`
+	HasMore bool              `json:"hasMore"`
 	// DiscsWithBackup names the discs whose repaired copy is still on disk.
 	// History lists every rip that ever came off a copy, but most of those
 	// copies are long gone — this is what separates the ones worth offering to
@@ -129,10 +129,10 @@ func parseTrackMetadata(raw string) ripper.TrackMetadata {
 // endpoint — are built from this one value.
 func (s *Server) buildActivityStore(c echo.Context) (activityStoreJSON, error) {
 	store := activityStoreJSON{
-		Active:    make([]activityJobJSON, 0),
-		Pending:   make([]activityJobJSON, 0),
-		History:   make([]activityJobJSON, 0),
-		Page:      1,
+		Active:  make([]activityJobJSON, 0),
+		Pending: make([]activityJobJSON, 0),
+		History: make([]activityJobJSON, 0),
+		Page:    1,
 	}
 
 	// Active jobs from the rip engine.
@@ -163,7 +163,7 @@ func (s *Server) buildActivityStore(c echo.Context) (activityStoreJSON, error) {
 				// A page loaded mid-rip has seen no events, so the phase has to
 				// come from the engine or the byte counter starts out lying
 				// again until the next update arrives.
-				Phase: snap.Phase,
+				Phase:         snap.Phase,
 				CopyStartedAt: rfc3339OrEmpty(snap.CopyStartedAt),
 				ReadError:     snap.ReadError,
 				ReadErrorAt:   rfc3339OrEmpty(snap.ReadErrorAt),
@@ -272,30 +272,30 @@ func (s *Server) buildActivityStore(c echo.Context) (activityStoreJSON, error) {
 			failureOutput, failureDropped, _ = s.ripEngine.RecentFailure(j.ID)
 		}
 		store.History = append(store.History, activityJobJSON{
-			ID:                j.ID,
-			DiscName:          j.DiscName,
-			TitleName:         j.TitleName,
-			ContentType:       normalizeContentType(j.ContentType),
-			Status:            j.Status,
-			Error:             j.ErrorMessage,
-			OutputPath:        j.OutputPath,
-			Duration:          j.Duration,
-			CreatedAt:         j.CreatedAt.Format("2006-01-02 15:04"),
+			ID:          j.ID,
+			DiscName:    j.DiscName,
+			TitleName:   j.TitleName,
+			ContentType: normalizeContentType(j.ContentType),
+			Status:      j.Status,
+			Error:       j.ErrorMessage,
+			OutputPath:  j.OutputPath,
+			Duration:    j.Duration,
+			CreatedAt:   j.CreatedAt.Format("2006-01-02 15:04"),
 			// When the job reached its final state, which is what History is
 			// about. CreatedAt is when it was queued: every title picked from
 			// one disc shares it, so a disc's rows all read the same minute
 			// however long apart they finished. RFC 3339 in UTC, for the page
 			// to show in the viewer's own time zone.
-			FinishedAt: j.UpdatedAt.UTC().Format(time.RFC3339),
-			Salvageable:       salvageable(j.Status, j.ErrorMessage),
-			SalvageNote:       j.SalvageNote,
+			FinishedAt:  j.UpdatedAt.UTC().Format(time.RFC3339),
+			Salvageable: salvageable(j.Status, j.ErrorMessage),
+			SalvageNote: j.SalvageNote,
 
 			FailureOutput:        failureOutput,
 			FailureOutputDropped: failureDropped,
-			SizeHuman:         deliveredSize(j.OutputSizeBytes, meta.SizeHuman),
-			CopyRate:          completedCopyRate(j.Status, j.OutputSizeBytes, j.CopyStartedAt, j.CopyFinishedAt),
-			AudioTracks:       meta.AudioTracks,
-			SubtitleLanguages: meta.SubtitleLanguages,
+			SizeHuman:            deliveredSize(j.OutputSizeBytes, meta.SizeHuman),
+			CopyRate:             completedCopyRate(j.Status, j.OutputSizeBytes, j.CopyStartedAt, j.CopyFinishedAt),
+			AudioTracks:          meta.AudioTracks,
+			SubtitleLanguages:    meta.SubtitleLanguages,
 		})
 	}
 

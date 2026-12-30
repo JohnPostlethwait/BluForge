@@ -18,6 +18,7 @@ import (
 // never consulted it.
 func TestDiscardIsRefusedWhileAJobIsRippingFromTheCopy(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(0, "")
 	dir := backupFixture(t, "in-use")
 
 	orch.registerRecovered(0, &RecoveredDisc{Dir: dir, Source: makemkv.FileSource(dir)})
@@ -41,6 +42,7 @@ func TestDiscardIsRefusedWhileAJobIsRippingFromTheCopy(t *testing.T) {
 // Same guard, reached by disc name from the activity page.
 func TestDiscardByDiscIsRefusedWhileAJobIsRippingFromTheCopy(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(0, "")
 	dir := backupFixture(t, "in-use-by-disc")
 
 	orch.registerRecovered(0, &RecoveredDisc{

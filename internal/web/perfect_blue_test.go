@@ -71,7 +71,7 @@ func TestSwappingToASameLabelDiscShowsTheNewDisc(t *testing.T) {
 	mgr := drivemanager.NewManager(&driveWithDiscExecutor{discName: "PERFECT_BLUE"}, func(drivemanager.DriveEvent) {})
 	mgr.Refresh(context.Background())
 
-	orch := workflow.NewOrchestrator(workflow.OrchestratorDeps{Scanner: scanner})
+	orch := workflow.NewOrchestrator(workflow.OrchestratorDeps{Scanner: scanner, Drives: mgr.State()})
 	srv := newTestServer(t, mgr)
 	srv.orchestrator = orch
 	srv.echo.POST("/drives/:id/scan", srv.handleDriveScan)

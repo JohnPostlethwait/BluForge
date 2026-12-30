@@ -100,6 +100,7 @@ func setupOrchestratorWithScannerAndBroadcast(t *testing.T, scanner DiscScanner,
 		OnBroadcast: broadcast,
 		Scanner:     scanner,
 	})
+	orch.InjectDisc(0, "")
 
 	// Create the output directory so disk space checks pass.
 	outputDir := filepath.Join(tmpDir, "output")
@@ -167,4 +168,10 @@ func tronStreams() []makemkv.StreamInfo {
 		// French subtitle
 		{TitleIndex: 0, StreamIndex: 5, Attributes: map[int]string{1: "S_HDMV/PGS", 3: "fra", 4: "French", 6: "PGS"}},
 	}
+}
+
+// ReleaseRecoveredForDrive takes the disc out of a drive, which is all it takes
+// for the drive to stop reading from that disc's copy.
+func (o *Orchestrator) ReleaseRecoveredForDrive(driveIndex int) {
+	o.drives.Leave(driveIndex, "tray open")
 }

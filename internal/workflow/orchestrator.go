@@ -17,6 +17,7 @@ import (
 	"github.com/johnpostlethwait/bluforge/internal/db"
 	"github.com/johnpostlethwait/bluforge/internal/ddrescue"
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/fsutil"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/organizer"
@@ -45,9 +46,11 @@ type OrchestratorDeps struct {
 	// with ddrescue: the drives broker. Optional: without it, nothing reads a
 	// disc's filesystem.
 	Holder DriveHolder
-	// OnDriveState reports a drive state the poller cannot infer on its own,
-	// so a drive spending 40 minutes in recovery does not look idle. Optional.
-	OnDriveState func(driveIndex int, state string)
+	// Drives is the record of what each drive holds and is doing. Every scan,
+	// recovery and salvage is begun in it, and every question about which disc
+	// is in a drive is answered from it. Without one the orchestrator has a
+	// record of its own, with no drives in it.
+	Drives *drivestate.Store
 }
 
 // Orchestrator coordinates the end-to-end rip pipeline: disk space check,
@@ -65,9 +68,9 @@ type Orchestrator struct {
 	discDB      *discdb.Client
 	cache       *discdb.Cache
 
-	backupper    DiscBackupper
-	holder       DriveHolder
-	onDriveState func(driveIndex int, state string)
+	backupper DiscBackupper
+	holder    DriveHolder
+	drives    *drivestate.Store
 	// checkSpace verifies the scratch volume can hold a disc backup. Injected
 	// so the early-failure path can be tested without filling a disk.
 	checkSpace func(path string, needBytes int64) error
@@ -78,18 +81,10 @@ type Orchestrator struct {
 	onDiscChanged func(driveIndex int)
 
 	scanMu    sync.RWMutex
-	scanCache map[string]*cachedScan // keyed by "driveIndex:discName"
-	// driveDisc is the disc each drive currently holds, as last reported by the
-	// drive itself. It is what makes a cache lookup exact: the cache is keyed by
-	// drive and disc, but nearly every caller has only a drive index, and
-	// answering those with "whatever is cached for this drive" is how one disc's
-	// titles get shown for another. Guarded by scanMu.
-	driveDisc map[int]string
-	// scanning tracks in-flight scans so the page can be told what a scan that
-	// takes half an hour is actually doing. Guarded by scanMu.
+	scanCache map[drivestate.LoadID]*cachedScan
+	// scanning paces what each running scan tells the page. That a scan is
+	// running, and on what, is in drives. Guarded by scanMu.
 	scanning map[int]*scanState
-	// scanLast is how each drive's most recent scan ended. Guarded by scanMu.
-	scanLast map[int]scanOutcome
 	// scanCancel holds the cancel for each running scan, keyed by drive index,
 	// so a physical drive change can stop makemkvcon reading a disc that is no
 	// longer there. The scan is detached from the caller's context on purpose
@@ -102,20 +97,10 @@ type Orchestrator struct {
 	// outputDir is guarded by the same mutex: it is where scratch backups go.
 	recoveredMu sync.Mutex
 	recovered   map[int]*recoveredDisc
-	// recovering guards against a second backup being started for a drive that
-	// is already being recovered — two ~100GB copies racing each other.
-	recovering map[int]bool
-	// salvaging maps a drive being recovered from physical damage to the cancel
-	// that pauses it. Mutually exclusive with recovering: both copy the whole
-	// disc. Guarded by recoveredMu.
-	salvaging map[int]context.CancelFunc
 	// partialScratch holds unfinished salvage copies restored from a previous
 	// run: protected from the startup sweep, not offered as rippable.
 	partialScratch []string
-	// salvageLabels remembers which disc each drive is salvaging, so a progress
-	// broadcast can say whether there is work to resume from.
-	salvageLabels map[int]string
-	outputDir     string
+	outputDir      string
 
 	// scanLocks serialises scans per drive. Guarded by scanLockMu.
 	scanLockMu sync.Mutex
@@ -168,9 +153,10 @@ type recoveredDisc struct {
 	discLabels []string
 	// refCount is how many jobs are still ripping from this backup.
 	refCount int
-	// retired means the drive has moved on — the disc was ejected or replaced.
-	// The copy is kept regardless; only a successful rip or an explicit discard
-	// removes it.
+	// load is the disc in the drive this copy stands in for, once that is
+	// known, and notLoad one it was shown not to be a copy of. See currentFor.
+	load, notLoad drivestate.LoadID
+	// retired means nothing may be read from this copy again.
 	retired bool
 	// ripFailed records that at least one job using this backup did not
 	// succeed, which is what keeps the copy on disk for a retry.
@@ -187,26 +173,41 @@ type recoveredDisc struct {
 
 // NewOrchestrator creates a new Orchestrator from the provided dependencies.
 func NewOrchestrator(deps OrchestratorDeps) *Orchestrator {
+	if deps.Drives == nil {
+		deps.Drives = drivestate.NewStore()
+	}
 	return &Orchestrator{
-		store:        deps.Store,
-		engine:       deps.Engine,
-		organizer:    deps.Organizer,
-		onBroadcast:  deps.OnBroadcast,
-		scanner:      deps.Scanner,
-		discDB:       deps.DiscDB,
-		cache:        deps.Cache,
-		backupper:    deps.Backupper,
-		holder:       deps.Holder,
-		onDriveState: deps.OnDriveState,
+		store:       deps.Store,
+		engine:      deps.Engine,
+		organizer:   deps.Organizer,
+		onBroadcast: deps.OnBroadcast,
+		scanner:     deps.Scanner,
+		discDB:      deps.DiscDB,
+		cache:       deps.Cache,
+		backupper:   deps.Backupper,
+		holder:      deps.Holder,
+		drives:      deps.Drives,
 
 		checkSpace: ripper.CheckDiskSpace,
-		scanCache:  make(map[string]*cachedScan),
-		driveDisc:  make(map[int]string),
+		scanCache:  make(map[drivestate.LoadID]*cachedScan),
 		recovered:  make(map[int]*recoveredDisc),
-		recovering: make(map[int]bool),
-		salvaging:  make(map[int]context.CancelFunc),
 		scanLocks:  make(map[int]*sync.Mutex),
 	}
+}
+
+// Drives is the record this orchestrator works from.
+func (o *Orchestrator) Drives() *drivestate.Store { return o.drives }
+
+// loadIn is the disc in a drive now, or 0.
+func (o *Orchestrator) loadIn(driveIndex int) drivestate.LoadID {
+	d, _ := o.drives.Get(driveIndex)
+	return d.Load()
+}
+
+// driveDiscName is the name of the disc in a drive now, or "".
+func (o *Orchestrator) driveDiscName(driveIndex int) string {
+	d, _ := o.drives.Get(driveIndex)
+	return d.DiscName()
 }
 
 // ManualRip processes each title in params, building destination paths,
@@ -214,6 +215,29 @@ func NewOrchestrator(deps OrchestratorDeps) *Orchestrator {
 // to the engine. It returns a RipResult summarising the outcome of each title.
 func (o *Orchestrator) ManualRip(params ManualRipParams) RipResult {
 	var result RipResult
+
+	// What the titles are read from is settled once, for the whole batch: the
+	// repaired copy of the disc if it has one, or the disc.
+	now := o.loadIn(params.DriveIndex)
+	if params.Load == 0 {
+		params.Load = now
+	}
+	if params.copy == nil && params.Load == now {
+		params.copy = o.currentRecovered(params.DriveIndex)
+	}
+	if params.copy == nil && (params.Load == 0 || params.Load != o.loadIn(params.DriveIndex)) {
+		reason := drivestate.ErrDiscChanged
+		if params.Load == 0 {
+			reason = drivestate.ErrNoDisc
+		}
+		slog.Warn("refusing a rip", "drive_index", params.DriveIndex, "disc", params.DiscName, "reason", reason)
+		for _, sel := range params.Titles {
+			result.Titles = append(result.Titles, TitleResult{
+				TitleIndex: sel.TitleIndex, Status: "failed", Reason: reason.Error(),
+			})
+		}
+		return result
+	}
 
 	// Create one parent temp directory for all titles in this rip session.
 	// Individual per-title subdirs are created lazily when each job starts.
@@ -344,7 +368,7 @@ func (o *Orchestrator) processTitle(params ManualRipParams, sel TitleSelection, 
 		TrackMetadata: string(metaJSON),
 		// A rip from a salvaged disc carries damage the file itself cannot
 		// explain. The job record is where that explanation lives.
-		SalvageNote: o.salvageNoteForDrive(params.DriveIndex),
+		SalvageNote: params.salvageNote(),
 		// The choices behind this rip, kept so a salvage can repeat it exactly
 		// rather than sending the user back to choose everything again.
 		SourceFile:    sel.SourceFile,
@@ -363,6 +387,7 @@ func (o *Orchestrator) processTitle(params ManualRipParams, sel TitleSelection, 
 	// queued jobs don't create orphaned temp dirs up front.
 	ripJob := ripper.NewJob(params.DriveIndex, sel.TitleIndex, params.DiscName, "")
 	ripJob.ID = jobID
+	ripJob.Load = params.Load
 	ripJob.TitleName = sel.TitleName
 	// The index alone is not enough to identify a title across makemkvcon
 	// invocations; the source file is what the rip verifies against.
@@ -376,7 +401,7 @@ func (o *Orchestrator) processTitle(params ManualRipParams, sel TitleSelection, 
 	// and retrying at a post-collapse index that no longer exists. Carry the
 	// playlists it dropped too: the rip pass numbers titles before dropping them,
 	// so one ahead of this title shifts it up by one.
-	if scan := o.GetCachedScanByDrive(params.DriveIndex); scan != nil {
+	if scan := o.cachedScanOf(params.Load); scan != nil {
 		ripJob.DuplicatePlaylists = makemkv.DuplicatePlaylistsOf(scan.Messages, sel.SourceFile)
 		ripJob.SkippedPlaylists = makemkv.SkippedPlaylists(scan)
 	}
@@ -386,10 +411,10 @@ func (o *Orchestrator) processTitle(params ManualRipParams, sel TitleSelection, 
 	// Track selection and everything else is unchanged — only the source moves.
 	// The claim is on the backup itself, so this job releases the copy it read
 	// from even if the drive is given a different disc in the meantime.
-	var backupClaim *recoveredDisc
-	if src := o.RecoveredSource(params.DriveIndex); src != nil {
-		ripJob.Source = *src
-		backupClaim = o.retainRecovered(params.DriveIndex)
+	backupClaim := params.copy
+	if backupClaim != nil {
+		ripJob.Source = backupClaim.source
+		o.retain(backupClaim)
 	}
 
 	// OnStart: create the per-title subdir inside the shared parent temp dir.
@@ -585,14 +610,17 @@ func discOutputDir(params ManualRipParams, sel TitleSelection) string {
 
 // cachedScan is a scan together with what identifies the disc it came from.
 //
-// The fingerprint is the point: the cache is keyed by drive index and disc
-// name, and a volume label is not identity. A two-disc set sharing one label
-// served the first disc's titles for the second until the entry could be
-// checked against what a fresh read actually found.
+// The cache is keyed by the disc's load, so another disc never finds it. The
+// fingerprint covers the one swap the record cannot see: a disc changed while
+// the drive was held. A fresh scan that finds other titles gives it away.
 type cachedScan struct {
 	scan        *makemkv.DiscScan
 	fingerprint string
 	at          time.Time
+	driveIndex  int
+	// fromCopy marks a scan of a repaired copy, whose titles are not expected
+	// to match those of the damaged disc.
+	fromCopy bool
 }
 
 // ScanResult is a cached scan and its provenance, for a page that has to say
@@ -629,6 +657,10 @@ func (o *Orchestrator) scanDisc(ctx context.Context, driveIndex int, force bool)
 	if o.scanner == nil {
 		slog.Error("orchestrator: scan requested but no scanner configured")
 		return nil, fmt.Errorf("no scanner configured")
+	}
+	load := o.loadIn(driveIndex)
+	if load == 0 {
+		return nil, drivestate.ErrNoDisc
 	}
 
 	// A recovered disc is served from its stripped backup. Re-reading the drive
@@ -667,9 +699,7 @@ func (o *Orchestrator) scanDisc(ctx context.Context, driveIndex int, force bool)
 				"drive_index", driveIndex, "source", src.Arg(), "forced", force)
 			scan, err := o.backupper.ScanSource(ctx, *src)
 			if err == nil && len(scan.Titles) > 0 {
-				// Under the disc in the drive, not under what the copy calls
-				// itself — otherwise this rescan happens again on every request.
-				o.cacheScanFor(driveIndex, o.driveDiscName(driveIndex), scan)
+				o.cacheScanFor(driveIndex, load, scan, true)
 				return scan, nil
 			}
 			slog.Warn("orchestrator: restored backup did not scan; falling back to the drive",
@@ -715,6 +745,10 @@ func (o *Orchestrator) scanDisc(ctx context.Context, driveIndex int, force bool)
 	o.registerScanCancel(driveIndex, cancelScan)
 	defer o.clearScanCancel(driveIndex)
 	scan, err := o.scanOnce(scanCtx, driveIndex)
+	if o.loadIn(driveIndex) != load {
+		slog.Warn("orchestrator: the disc left while it was being scanned", "drive_index", driveIndex, "error", err)
+		return nil, errors.New("the disc was taken out while it was being scanned")
+	}
 	if err != nil {
 		recovered, recErr := o.maybeRecover(ctx, driveIndex, err)
 		if recErr != nil {
@@ -730,57 +764,57 @@ func (o *Orchestrator) scanDisc(ctx context.Context, driveIndex int, force bool)
 		o.RecordDirectScan(scan)
 	}
 
-	// Under the disc in the drive. A scan that came back from recovery is a scan
-	// of the copy, and names itself after the copied BDMV rather than the disc.
-	o.cacheScanFor(driveIndex, o.driveDiscName(driveIndex), scan)
+	o.cacheScanFor(driveIndex, load, scan, false)
 
 	return scan, nil
 }
 
-// cacheScanFor stores a scan under the disc it belongs to, where that is not
-// the name the scan reports about itself.
-//
-// A scan of a repaired copy is a folder scan, and a folder scan reports what
-// the copied BDMV calls itself rather than the disc's volume label. Filing it
-// under that name leaves it unreachable to anyone asking about the disc, which
-// is everyone.
-func (o *Orchestrator) cacheScanFor(driveIndex int, discLabel string, scan *makemkv.DiscScan) {
-	if scan == nil {
+// cacheScanFor stores a scan for the disc it was read from. fromCopy marks one
+// read from a repaired copy of that disc. A scan of a disc that has left is
+// dropped.
+func (o *Orchestrator) cacheScanFor(driveIndex int, load drivestate.LoadID, scan *makemkv.DiscScan, fromCopy bool) {
+	if scan == nil || load == 0 || o.loadIn(driveIndex) != load {
 		return
 	}
-	if discLabel == "" {
-		discLabel = scan.DiscName
-	}
-	key := fmt.Sprintf("%d:%s", driveIndex, discLabel)
 	fingerprint := makemkv.ScanFingerprint(scan)
 
-	// Whatever this drive held before, under any label. The disc that was
-	// swapped out answered to the label the new one now uses, so looking only
-	// under the new key would compare the disc against itself.
+	o.scanMu.RLock()
+	previous := o.scanCache[load]
+	o.scanMu.RUnlock()
+
+	// The disc was changed for another without the drive ever being seen empty,
+	// because the drive is not watched while it is in use. An empty fingerprint
+	// is a scan that found no titles, which describes no disc.
+	if previous != nil && !fromCopy && !previous.fromCopy &&
+		previous.fingerprint != "" && fingerprint != "" && previous.fingerprint != fingerprint {
+		slog.Info("orchestrator: a different disc is in this drive",
+			"drive_index", driveIndex,
+			"was", previous.scan.DiscName, "was_fingerprint", previous.fingerprint,
+			"now", scan.DiscName, "now_fingerprint", fingerprint)
+		now, err := o.drives.Replaced(driveIndex, load, scan.DiscName)
+		if err != nil {
+			return // it left as the scan finished
+		}
+		load = now
+		if o.onDiscChanged != nil {
+			o.onDiscChanged(driveIndex)
+		}
+	} else if scan.DiscName != "" && !fromCopy && o.driveDiscName(driveIndex) == "" {
+		// The disc's name could not be read when it went in. Now it has been.
+		_ = o.drives.Identified(driveIndex, load, scan.DiscName, "a scan read the disc's name")
+	}
+
 	o.scanMu.Lock()
-	previous := o.newestCachedForDrive(driveIndex)
-	o.scanCache[key] = &cachedScan{scan: scan, fingerprint: fingerprint, at: time.Now()}
+	for l, e := range o.scanCache {
+		if e.driveIndex == driveIndex && l != load {
+			delete(o.scanCache, l) // of discs that have left this drive
+		}
+	}
+	o.scanCache[load] = &cachedScan{scan: scan, fingerprint: fingerprint, at: time.Now(), driveIndex: driveIndex, fromCopy: fromCopy}
 	o.scanMu.Unlock()
 
 	slog.Info("orchestrator: disc scan cached",
-		"drive_index", driveIndex, "cache_key", key, "fingerprint", fingerprint)
-
-	// An empty fingerprint on either side means a scan that found no titles,
-	// which describes no disc. Comparing those would report a disc change on
-	// every failed scan.
-	if previous == nil || previous.fingerprint == "" || fingerprint == "" {
-		return
-	}
-	if previous.fingerprint == fingerprint {
-		return
-	}
-
-	slog.Info("orchestrator: a different disc is in this drive",
-		"drive_index", driveIndex,
-		"was", previous.scan.DiscName, "was_fingerprint", previous.fingerprint,
-		"now", scan.DiscName, "now_fingerprint", fingerprint)
-
-	o.discChanged(driveIndex, scan.DiscName)
+		"drive_index", driveIndex, "load", load, "disc", scan.DiscName, "fingerprint", fingerprint)
 }
 
 // SetOnDiscChanged registers the callback fired when a scan finds a different
@@ -792,37 +826,6 @@ func (o *Orchestrator) cacheScanFor(driveIndex int, discLabel string, scan *make
 // drop it, and that is the web server, which is built after this orchestrator.
 func (o *Orchestrator) SetOnDiscChanged(fn func(driveIndex int)) {
 	o.onDiscChanged = fn
-}
-
-// discChanged drops everything bound to the disc that just left the drive.
-//
-// Any repaired copy is already handled before the read that got us here — see
-// copyIsForAnotherDisc — so what is left is the state outside this package: the
-// release the user picked, the search results behind it, and the mapping saved
-// against them, all of which describe the disc that just came out.
-func (o *Orchestrator) discChanged(driveIndex int, discLabel string) {
-	slog.Info("orchestrator: dropping state bound to the disc that left the drive",
-		"drive_index", driveIndex, "disc", discLabel)
-
-	if o.onDiscChanged != nil {
-		o.onDiscChanged(driveIndex)
-	}
-}
-
-// newestCachedForDrive returns the most recently cached scan for a drive, under
-// any disc label. Callers must hold scanMu.
-func (o *Orchestrator) newestCachedForDrive(driveIndex int) *cachedScan {
-	prefix := fmt.Sprintf("%d:", driveIndex)
-	var newest *cachedScan
-	for key, entry := range o.scanCache {
-		if !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		if newest == nil || entry.at.After(newest.at) {
-			newest = entry
-		}
-	}
-	return newest
 }
 
 // CachedScanInfo returns the cached scan for the disc a drive is holding, along
@@ -845,57 +848,29 @@ func (o *Orchestrator) CachedScanInfo(driveIndex int) *ScanResult {
 	}
 }
 
-// driveDiscName returns the disc a drive currently holds, or "" if it has not
-// reported one.
-func (o *Orchestrator) driveDiscName(driveIndex int) string {
-	o.scanMu.RLock()
-	defer o.scanMu.RUnlock()
-	return o.driveDisc[driveIndex]
-}
-
-// setDriveDiscName records the disc a drive currently holds, so cache lookups
-// made with only a drive index can still be exact.
-func (o *Orchestrator) setDriveDiscName(driveIndex int, discLabel string) {
-	if discLabel == "" {
-		return
-	}
+// InvalidateScan removes any cached scan for the given drive index.
+func (o *Orchestrator) InvalidateScan(driveIndex int) {
 	o.scanMu.Lock()
 	defer o.scanMu.Unlock()
-	o.driveDisc[driveIndex] = discLabel
+	for load, entry := range o.scanCache {
+		if entry.driveIndex == driveIndex {
+			delete(o.scanCache, load)
+		}
+	}
 }
 
-// CachedScan returns a previously cached scan for the given drive and disc name,
-// or nil if no cached result exists.
-func (o *Orchestrator) CachedScan(driveIndex int, discName string) *makemkv.DiscScan {
-	key := fmt.Sprintf("%d:%s", driveIndex, discName)
+// cachedScanOf returns the cached scan of one disc, or nil.
+func (o *Orchestrator) cachedScanOf(load drivestate.LoadID) *makemkv.DiscScan {
 	o.scanMu.RLock()
 	defer o.scanMu.RUnlock()
-	if entry := o.scanCache[key]; entry != nil {
+	if entry := o.scanCache[load]; entry != nil {
 		return entry.scan
 	}
 	return nil
 }
 
-// InvalidateScan removes any cached scan for the given drive index.
-func (o *Orchestrator) InvalidateScan(driveIndex int) {
-	o.scanMu.Lock()
-	defer o.scanMu.Unlock()
-	prefix := fmt.Sprintf("%d:", driveIndex)
-	for key := range o.scanCache {
-		if strings.HasPrefix(key, prefix) {
-			delete(o.scanCache, key)
-		}
-	}
-}
-
-// GetCachedScanByDrive returns the cached scan for the disc a drive is holding,
-// or nil when there is none.
-//
-// Nearly every caller has a drive index and no disc name, and this used to
-// answer them with whatever was cached for that drive. That is only ever
-// correct because a disc change clears the cache — an event, and an event can
-// be missed or not have happened yet after a restart. When the drive has told
-// us what it holds, the lookup is exact instead.
+// GetCachedScanByDrive returns the cached scan of the disc in a drive now, or
+// nil when there is none.
 func (o *Orchestrator) GetCachedScanByDrive(driveIndex int) *makemkv.DiscScan {
 	o.scanMu.RLock()
 	defer o.scanMu.RUnlock()
@@ -937,17 +912,8 @@ func (o *Orchestrator) cachedSince(driveIndex int, force bool, after time.Time) 
 // cachedEntryForDrive resolves the cache entry for the disc a drive holds.
 // Callers must hold scanMu.
 func (o *Orchestrator) cachedEntryForDrive(driveIndex int) *cachedScan {
-	if disc := o.driveDisc[driveIndex]; disc != "" {
-		return o.scanCache[fmt.Sprintf("%d:%s", driveIndex, disc)]
-	}
-
-	// The drive has not reported a disc yet. Falling back to the drive's only
-	// cached scan is what this always did, and it is no worse than before.
-	prefix := fmt.Sprintf("%d:", driveIndex)
-	for key, entry := range o.scanCache {
-		if strings.HasPrefix(key, prefix) {
-			return entry
-		}
+	if load := o.loadIn(driveIndex); load != 0 {
+		return o.scanCache[load]
 	}
 	return nil
 }
@@ -963,6 +929,8 @@ func (o *Orchestrator) AutoRip(ctx context.Context, driveIndex int, cfg AutoRipC
 	if err != nil {
 		return fmt.Errorf("auto-rip scan: %w", err)
 	}
+	// Matching takes a while. The rip is for this disc and no later one.
+	load := o.loadIn(driveIndex)
 
 	discKey := discdb.BuildDiscKey(scan)
 
@@ -991,6 +959,7 @@ func (o *Orchestrator) AutoRip(ctx context.Context, driveIndex int, cfg AutoRipC
 
 	params := ManualRipParams{
 		DriveIndex:      driveIndex,
+		Load:            load,
 		DiscName:        scan.DiscName,
 		DiscKey:         discKey,
 		Titles:          titles,
@@ -1297,14 +1266,32 @@ func (o *Orchestrator) unmatchedTitles(scan *makemkv.DiscScan, opts *makemkv.Sel
 
 // InjectCachedScan is a test helper that inserts a scan into the cache.
 func (o *Orchestrator) InjectCachedScan(driveIndex int, scan *makemkv.DiscScan) {
-	key := fmt.Sprintf("%d:%s", driveIndex, scan.DiscName)
+	if o.loadIn(driveIndex) == 0 {
+		o.InjectDisc(driveIndex, scan.DiscName)
+	}
 	o.scanMu.Lock()
 	defer o.scanMu.Unlock()
-	o.scanCache[key] = &cachedScan{
+	o.scanCache[o.loadIn(driveIndex)] = &cachedScan{
 		scan:        scan,
 		fingerprint: makemkv.ScanFingerprint(scan),
 		at:          time.Now(),
+		driveIndex:  driveIndex,
 	}
+}
+
+// InjectDisc puts a disc in a drive's record, adding the drive if need be. For
+// tests. A disc of that name already there is left alone, and one with no name
+// is given it.
+func (o *Orchestrator) InjectDisc(driveIndex int, name string) {
+	d, ok := o.drives.Get(driveIndex)
+	if !ok {
+		o.drives.Attach(driveIndex, "", "")
+	}
+	load := d.Load()
+	if load == 0 || (d.DiscName() != "" && d.DiscName() != name) {
+		load, _ = o.drives.Arrive(driveIndex)
+	}
+	_ = o.drives.Identified(driveIndex, load, name, "injected")
 }
 
 // buildTrackMetadata extracts audio and subtitle metadata from a scanned title,

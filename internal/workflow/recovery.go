@@ -19,6 +19,7 @@ import (
 	"github.com/johnpostlethwait/bluforge/internal/db"
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
 	"github.com/johnpostlethwait/bluforge/internal/drives"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/fsutil"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/mpls"
@@ -113,6 +114,8 @@ type RecoveredDisc struct {
 	// unmount releases the disc mount the links depend on. Held until the last
 	// job finishes, since unmounting mid-rip would break it.
 	unmount func()
+	// load is the disc the copy was made from, while it is in the drive.
+	load drivestate.LoadID
 }
 
 // RecoverSpuriousAACS determines whether a disc that failed to open carries a
@@ -420,11 +423,16 @@ func (o *Orchestrator) maybeRecover(ctx context.Context, driveIndex int, scanErr
 		devicePath = loc.DevicePathForDrive(ctx, driveIndex)
 	}
 
-	if !o.beginRecovery(driveIndex) {
+	work, err := o.drives.Begin(driveIndex, drivestate.Request{Kind: drivestate.Recover})
+	if errors.Is(err, drivestate.ErrBusy) {
 		return nil, fmt.Errorf("%w for drive %d", ErrRecoveryInProgress, driveIndex)
 	}
+	if err != nil {
+		return nil, err
+	}
 
-	discName := discLabelFor(ctx, o.scanner, driveIndex, se.Scan.DiscName)
+	discName := o.discLabelFor(ctx, driveIndex, se.Scan.DiscName)
+	work.Label(discName)
 	dumpPath := dumpPathFromMessages(se.Messages())
 	if discName == "" {
 		slog.Warn("recovery: disc reports no label; diagnostics will be harder to correlate",
@@ -439,13 +447,9 @@ func (o *Orchestrator) maybeRecover(ctx context.Context, driveIndex int, scanErr
 	bgCtx := context.WithoutCancel(ctx)
 
 	go func() {
-		// A safety net only. The slot is released explicitly before each
-		// outcome is announced; this catches a panic in the recovery itself.
-		defer o.endRecovery(driveIndex)
-
-		// Mark the drive so it does not read as idle for the length of the backup.
-		o.setDriveState(driveIndex, "recovering")
-		defer o.setDriveState(driveIndex, "detected")
+		// A safety net only. The work is ended explicitly before each outcome is
+		// announced; this catches a panic in the recovery itself.
+		defer work.End()
 
 		// finish releases the recovery slot before its outcome goes out.
 		//
@@ -454,7 +458,7 @@ func (o *Orchestrator) maybeRecover(ctx context.Context, driveIndex int, scanErr
 		// Announcing first left a window where it answered "still recovering",
 		// putting the banner back up over a recovery that has finished, with
 		// nothing left to take it down again.
-		finish := func() { o.endRecovery(driveIndex) }
+		finish := work.End
 
 		rec, err := o.RecoverSpuriousAACS(bgCtx, RecoveryRequest{
 			DriveIndex: driveIndex,
@@ -473,12 +477,12 @@ func (o *Orchestrator) maybeRecover(ctx context.Context, driveIndex int, scanErr
 			return
 		}
 
+		rec.load = work.Load()
 		o.registerRecovered(driveIndex, rec)
 		// Cache the recovered scan so the next scan request is served instantly
 		// rather than re-reading the disc that could not be read in the first
-		// place. Filed under the disc, not under what scanning the copy
-		// reported: a folder scan names itself after the copied BDMV.
-		o.cacheScanFor(driveIndex, discName, rec.Scan)
+		// place.
+		o.cacheScanFor(driveIndex, work.Load(), rec.Scan, true)
 		finish()
 		o.broadcastRecovery(driveIndex, discName, "done", 100, "")
 		slog.Info("recovery: complete, disc is ready to rip",
@@ -486,27 +490,6 @@ func (o *Orchestrator) maybeRecover(ctx context.Context, driveIndex int, scanErr
 	}()
 
 	return nil, fmt.Errorf("%w for drive %d", ErrRecoveryInProgress, driveIndex)
-}
-
-// beginRecovery claims the recovery slot for a drive, returning false when one
-// is already running.
-func (o *Orchestrator) beginRecovery(driveIndex int) bool {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	if o.recovering[driveIndex] {
-		return false
-	}
-	if o.recovering == nil {
-		o.recovering = make(map[int]bool)
-	}
-	o.recovering[driveIndex] = true
-	return true
-}
-
-func (o *Orchestrator) endRecovery(driveIndex int) {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	delete(o.recovering, driveIndex)
 }
 
 // RecoveryInProgress reports whether a drive is currently being recovered.
@@ -520,27 +503,9 @@ func (o *Orchestrator) RecoveryInProgress(driveIndex int) bool {
 
 // recoveryRunning reports whether a recovery is in flight for a drive.
 func (o *Orchestrator) recoveryRunning(driveIndex int) bool {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	return o.recovering[driveIndex]
-}
-
-// SetDriveStateReporter installs the callback used to publish drive states the
-// poller cannot infer. Set after construction because the drive manager and the
-// orchestrator each need the other.
-func (o *Orchestrator) SetDriveStateReporter(fn func(driveIndex int, state string)) {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	o.onDriveState = fn
-}
-
-func (o *Orchestrator) setDriveState(driveIndex int, state string) {
-	o.recoveredMu.Lock()
-	fn := o.onDriveState
-	o.recoveredMu.Unlock()
-	if fn != nil {
-		fn(driveIndex, state)
-	}
+	d, _ := o.drives.Get(driveIndex)
+	_, ok := d.Work(drivestate.Recover)
+	return ok
 }
 
 // broadcastRecovery pushes a recovery phase to the UI. Recovery runs
@@ -593,16 +558,18 @@ type DiscLabeller interface {
 	DiscLabelForDrive(ctx context.Context, driveIndex int) string
 }
 
-// discLabelFor resolves the best available label for a disc.
-//
-// The scan's own name wins when it has one. Otherwise the drive listing is
-// asked, which is what makes a disc that never opened still identifiable in the
-// diagnostics record and in its scratch directory name.
-func discLabelFor(ctx context.Context, scanner DiscScanner, driveIndex int, fromScan string) string {
+// discLabelFor resolves the best available label for a disc: the scan's own name
+// when it has one, then the drive's record, and only then makemkvcon. A disc
+// that never opened is still identifiable that way in the diagnostics record and
+// in its scratch directory name.
+func (o *Orchestrator) discLabelFor(ctx context.Context, driveIndex int, fromScan string) string {
 	if fromScan != "" {
 		return fromScan
 	}
-	if labeller, ok := scanner.(DiscLabeller); ok {
+	if name := o.driveDiscName(driveIndex); name != "" {
+		return name
+	}
+	if labeller, ok := o.scanner.(DiscLabeller); ok {
 		return labeller.DiscLabelForDrive(ctx, driveIndex)
 	}
 	return ""
@@ -651,12 +618,14 @@ func (o *Orchestrator) RecoveredDir(driveIndex int) string {
 // Any backup previously registered for that drive is retired rather than
 // discarded: if jobs are still ripping from it — a disc swapped mid-rip — it
 // survives until they finish, and only its map entry is replaced.
-func (o *Orchestrator) registerRecovered(driveIndex int, rec *RecoveredDisc) {
+func (o *Orchestrator) registerRecovered(driveIndex int, rec *RecoveredDisc) *recoveredDisc {
 	discLabel := discLabelOf(rec, o.driveDiscName(driveIndex))
 
-	o.recoveredMu.Lock()
-	stale := o.recovered[driveIndex]
-	o.recovered[driveIndex] = &recoveredDisc{
+	if rec.load == 0 {
+		rec.load = o.loadIn(driveIndex)
+	}
+	entry := &recoveredDisc{
+		load:        rec.load,
 		source:      rec.Source,
 		dir:         rec.Dir,
 		discLabels:  discLabelsFor(discLabel, rec.Dir),
@@ -664,6 +633,10 @@ func (o *Orchestrator) registerRecovered(driveIndex int, rec *RecoveredDisc) {
 		unmount:     rec.unmount,
 		salvageNote: salvageNoteFor(rec),
 	}
+
+	o.recoveredMu.Lock()
+	stale := o.recovered[driveIndex]
+	o.recovered[driveIndex] = entry
 	if stale != nil && stale.dir != rec.Dir {
 		// A previous backup for this drive is no longer the current disc, but it
 		// is not deleted: only a successful rip or an explicit discard removes a
@@ -675,7 +648,7 @@ func (o *Orchestrator) registerRecovered(driveIndex int, rec *RecoveredDisc) {
 	// A link tree is not worth persisting: its links dangle once the disc is
 	// unmounted, and rebuilding takes seconds. Only real copies are recorded.
 	if rec.Ephemeral {
-		return
+		return entry
 	}
 
 	// Persist so the copy survives a restart. Without the record the startup
@@ -690,6 +663,7 @@ func (o *Orchestrator) registerRecovered(driveIndex int, rec *RecoveredDisc) {
 			slog.Warn("recovery: could not record disc backup", "dir", rec.Dir, "error", err)
 		}
 	}
+	return entry
 }
 
 // RestoreBackups reloads recovered discs recorded by a previous run.
@@ -933,6 +907,20 @@ func (o *Orchestrator) retainRecovered(driveIndex int) *recoveredDisc {
 	return rec
 }
 
+// retain claims one copy for a job about to rip from it.
+func (o *Orchestrator) retain(rec *recoveredDisc) {
+	o.recoveredMu.Lock()
+	defer o.recoveredMu.Unlock()
+	rec.refCount++
+}
+
+// currentRecovered returns the copy a drive's disc is read from, or nil.
+func (o *Orchestrator) currentRecovered(driveIndex int) *recoveredDisc {
+	o.recoveredMu.Lock()
+	defer o.recoveredMu.Unlock()
+	return o.currentFor(driveIndex)
+}
+
 // releaseRecovered drops a job's claim on a backup.
 //
 // The copy is deleted only when every job that used it succeeded. A rip that
@@ -986,20 +974,14 @@ func (o *Orchestrator) releaseRecovered(claim *recoveredDisc, ripSucceeded bool)
 	}
 }
 
-// ReleaseRecoveredForDrive marks a drive's backup as no longer current, without
-// deleting it.
-//
-// Ejecting a disc used to throw the copy away. It no longer does: a copy that
-// never produced a successful rip is exactly the one worth keeping, and
-// removing it is an explicit action.
 // DropEphemeralForDrive discards a drive's symlink recovery once its disc has
 // gone.
 //
 // A symlink recovery is a tree of links pointing into the disc's mount, and
 // that mount is now taken down the moment the media changes — a live filesystem
 // on absent media is what wedges the drive. The links dangle from then on, so
-// the record cannot be allowed to survive: SetDriveDisc un-retires a record when
-// the same disc label returns, and the drive would go straight back to reading
+// the record cannot be allowed to survive: a copy is taken up again when a disc
+// of the same name returns, and the drive would go straight back to reading
 // through links that lead nowhere.
 //
 // A real copy on disk is untouched. It does not depend on the mount, it cost
@@ -1032,63 +1014,6 @@ func (o *Orchestrator) DropEphemeralForDrive(driveIndex int) {
 	removeBackupDir(dir)
 }
 
-func (o *Orchestrator) ReleaseRecoveredForDrive(driveIndex int) {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-
-	if rec, ok := o.recovered[driveIndex]; ok {
-		rec.retired = true
-	}
-}
-
-// SetDriveDisc tells the orchestrator which disc a drive currently holds, and
-// unbinds any copy that was made from a different one.
-//
-// A copy is bound to a drive index, and the drive outlives the disc. Putting a
-// second disc in the same drive left it bound to the first: the page announced
-// that a completely unrelated disc was being read from a repaired copy, and a
-// scan would have been served that copy's titles rather than the disc's.
-//
-// Unbinding is not deleting. The copy stays on disk and stays discardable — it
-// simply stops being what this drive reads.
-func (o *Orchestrator) SetDriveDisc(driveIndex int, discLabel string) {
-	// Recorded before the copy is considered, and under a different lock, so a
-	// cache lookup made with only a drive index can still be exact.
-	o.setDriveDiscName(driveIndex, discLabel)
-
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-
-	rec, ok := o.recovered[driveIndex]
-	if !ok {
-		return
-	}
-	// An empty label is a drive reporting no disc, or reporting one it has not
-	// identified yet. Neither is evidence about the copy, and acting on it would
-	// drop the copy during the gap right after a salvage finishes.
-	if discLabel == "" {
-		return
-	}
-
-	if slices.Contains(rec.discLabels, discLabel) {
-		// The copy's own disc. If it was set aside for another disc, it comes
-		// back — otherwise swapping a disc out and back in would send the drive
-		// to read the damaged original that needed repairing in the first place.
-		if rec.retired {
-			rec.retired = false
-			slog.Info("recovery: this disc's repaired copy is being read again",
-				"drive_index", driveIndex, "disc", discLabel, "dir", rec.dir)
-		}
-		return
-	}
-
-	if !rec.retired {
-		rec.retired = true
-		slog.Info("recovery: a different disc is in this drive, so its copy is no longer being read",
-			"drive_index", driveIndex, "disc", discLabel, "copy_of", rec.discLabels, "dir", rec.dir)
-	}
-}
-
 // retireRecoveredForDrive unbinds a drive's repaired copy.
 //
 // Unbinding is not deleting. The copy stays on disk and stays discardable — it
@@ -1102,7 +1027,7 @@ func (o *Orchestrator) retireRecoveredForDrive(driveIndex int, reason string) {
 		return
 	}
 
-	rec.retired = true
+	rec.load, rec.notLoad = 0, o.loadIn(driveIndex)
 	slog.Info("recovery: this copy is no longer being read",
 		"drive_index", driveIndex, "reason", reason, "copy_of", rec.discLabels, "dir", rec.dir)
 }
@@ -1110,8 +1035,8 @@ func (o *Orchestrator) retireRecoveredForDrive(driveIndex int, reason string) {
 // copyIsForAnotherDisc reports that the disc in the drive is demonstrably not
 // the one the drive's repaired copy was made from.
 //
-// SetDriveDisc already unbinds a copy when the volume label differs, which is
-// the case a label can settle. It cannot settle a two-disc set that ships both
+// currentFor ties a copy to a disc by volume label, which settles most cases.
+// It cannot settle a two-disc set that ships both
 // discs under one label: the copy stayed bound, and scanDisc consults the copy
 // before the cache, so the drive kept being read from the previous disc's
 // backup with nothing downstream able to notice.
@@ -1161,16 +1086,36 @@ func (o *Orchestrator) copyIsForAnotherDisc(ctx context.Context, driveIndex int)
 	return true
 }
 
-// currentFor returns the copy a drive should be read from, or nil.
+// currentFor returns the copy a drive's disc should be read from, or nil.
 //
-// Retired copies are excluded: they are kept on disk so they can be resumed or
-// discarded, but they are no longer what the drive holds.
+// A copy stands in for one disc. One made from the disc in the drive says so by
+// its load. One made earlier — before a restart, or before the disc was taken
+// out and put back — is recognised by the disc's name, once the disc has one.
+// Nothing is unbound by a swap: a different disc simply does not match, and the
+// copy waits on disk for its own. Callers must hold recoveredMu.
 func (o *Orchestrator) currentFor(driveIndex int) *recoveredDisc {
 	rec, ok := o.recovered[driveIndex]
 	if !ok || rec.retired {
 		return nil
 	}
-	return rec
+	d, _ := o.drives.Get(driveIndex)
+	load := d.Load()
+	if load == 0 || load == rec.notLoad {
+		return nil
+	}
+	if rec.load == load {
+		return rec
+	}
+	// A copy of a disc with no name can only be told by that. scanDisc compares
+	// the two discs' playlists before anything is read from it.
+	name := d.DiscName()
+	if slices.Contains(rec.discLabels, name) || (name == "" && len(rec.discLabels) == 0) {
+		rec.load = load
+		slog.Info("recovery: reading this disc from its repaired copy",
+			"drive_index", driveIndex, "disc", name, "dir", rec.dir)
+		return rec
+	}
+	return nil
 }
 
 func removeBackupDir(dir string) {

@@ -68,6 +68,7 @@ type Server struct {
 
 // NewServer creates and configures a new Server from the provided dependencies.
 func NewServer(deps ServerDeps) *Server {
+	mustShareDrives(deps)
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -313,5 +314,23 @@ func (s *Server) handleSSE(c echo.Context) error {
 			}
 			w.Flush()
 		}
+	}
+}
+
+// mustShareDrives panics unless everything that works on drives keeps them in
+// the one record. Each part runs perfectly well with a record of its own, and
+// the pages then show drives that contradict themselves, which is the fault the
+// shared record exists to end. It is a mistake in how the program is put
+// together, so it stops the program as it starts.
+func mustShareDrives(deps ServerDeps) {
+	if deps.DriveMgr == nil {
+		return
+	}
+	state := deps.DriveMgr.State()
+	if deps.Orchestrator != nil && deps.Orchestrator.Drives() != state {
+		panic("web: the orchestrator does not share the drive manager's record of the drives")
+	}
+	if deps.RipEngine != nil && deps.RipEngine.Drives() != state {
+		panic("web: the rip engine does not share the drive manager's record of the drives")
 	}
 }

@@ -65,6 +65,7 @@ func (s *slowScanner) context() context.Context {
 func TestScanSurvivesCallerCancellation(t *testing.T) {
 	scanner := newSlowScanner()
 	orch := NewOrchestrator(OrchestratorDeps{Scanner: scanner})
+	orch.InjectDisc(0, "")
 	defer close(scanner.release)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -97,6 +98,7 @@ func TestScanSurvivesCallerCancellation(t *testing.T) {
 func TestConcurrentScansOfOneDriveRunOnce(t *testing.T) {
 	scanner := newSlowScanner()
 	orch := NewOrchestrator(OrchestratorDeps{Scanner: scanner})
+	orch.InjectDisc(0, "")
 
 	var wg sync.WaitGroup
 	for i := 0; i < 3; i++ {

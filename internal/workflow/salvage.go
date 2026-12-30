@@ -17,6 +17,7 @@ import (
 	"github.com/johnpostlethwait/bluforge/internal/db"
 	"github.com/johnpostlethwait/bluforge/internal/ddrescue"
 	"github.com/johnpostlethwait/bluforge/internal/drives"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/fsutil"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/organizer"
@@ -322,9 +323,10 @@ func (o *Orchestrator) StartSalvage(driveIndex int) error {
 	// silent lie, and the button is on screen for that whole window.
 	ctx, cancel := context.WithTimeout(context.Background(), salvageDeadline)
 
-	if !o.beginSalvage(driveIndex, cancel) {
+	work, err := o.beginSalvage(driveIndex, cancel)
+	if err != nil {
 		cancel()
-		return ErrSalvageInProgress
+		return err
 	}
 	runID := atomic.AddInt64(&salvageRuns, 1)
 
@@ -332,32 +334,18 @@ func (o *Orchestrator) StartSalvage(driveIndex int) error {
 	if loc, ok := o.scanner.(DeviceLocator); ok {
 		devicePath = loc.DevicePathForDrive(context.Background(), driveIndex)
 	}
-	discLabel := discLabelFor(context.Background(), o.scanner, driveIndex, "")
+	discLabel := o.discLabelFor(context.Background(), driveIndex, "")
 	if discLabel == "" {
-		// Fall back to what the drive last reported. Without a label the copy is
-		// filed under whatever scanning it reports about itself, which nothing
-		// asking about this disc can find — including the check that decides
-		// whether the drive is still holding the disc this copy was made from,
-		// so the salvage disowns its own output the moment it finishes.
-		discLabel = o.driveDiscName(driveIndex)
-		slog.Warn("salvage: the drive did not report a disc name; using the last one it reported",
-			"drive_index", driveIndex, "disc", discLabel)
+		slog.Warn("salvage: the disc has no name; its copy will be hard to match to it later",
+			"drive_index", driveIndex)
 	}
-	o.recoveredMu.Lock()
-	if o.salvageLabels == nil {
-		o.salvageLabels = make(map[int]string)
-	}
-	o.salvageLabels[driveIndex] = discLabel
-	o.recoveredMu.Unlock()
+	work.Label(discLabel)
 
 	// Detached from any request: a salvage runs for hours and must not be killed
 	// by a browser giving up, nor run until the drive gives out.
 	go func() {
-		defer o.endSalvage(driveIndex)
+		defer work.End()
 		defer cancel()
-
-		o.setDriveState(driveIndex, "salvaging")
-		defer o.setDriveState(driveIndex, "detected")
 
 		rec, err := o.Salvage(ctx, SalvageRequest{
 			DriveIndex: driveIndex,
@@ -388,17 +376,15 @@ func (o *Orchestrator) StartSalvage(driveIndex int) error {
 			return
 		}
 
-		o.registerRecovered(driveIndex, rec)
-		// Filed under the disc, not under what scanning the copy reported. A
-		// folder scan names itself after the copied BDMV, and a scan filed under
-		// that name is one nobody asking about this disc can find.
-		o.cacheScanFor(driveIndex, discLabel, rec.Scan)
+		rec.load = work.Load()
+		made := o.registerRecovered(driveIndex, rec)
+		o.cacheScanFor(driveIndex, work.Load(), rec.Scan, true)
 
 		// Rip what the user already chose. They matched the disc, picked titles,
 		// chose languages and named the files before the rip failed; sending
 		// them back to do all of it again is not a recovery, it is starting
 		// over with extra steps.
-		ripped := o.ripAfterSalvage(driveIndex, discLabel, outputDir)
+		ripped := o.ripAfterSalvage(driveIndex, discLabel, outputDir, made)
 		msg := ""
 		if ripped > 0 {
 			noun := "titles"
@@ -416,26 +402,21 @@ func (o *Orchestrator) StartSalvage(driveIndex int) error {
 	return nil
 }
 
-// beginSalvage claims the drive. A salvage and a recovery cannot run together:
-// both copy the whole disc, and two at once would race for the drive and the
-// scratch directory.
-func (o *Orchestrator) beginSalvage(driveIndex int, cancel context.CancelFunc) bool {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	if o.recovering[driveIndex] || o.salvaging[driveIndex] != nil {
-		return false
+// beginSalvage records a salvage on the drive. A salvage and a recovery cannot
+// run together: both copy the whole disc, and two at once would race for the
+// drive and the scratch directory.
+func (o *Orchestrator) beginSalvage(driveIndex int, cancel context.CancelFunc) (*drivestate.Handle, error) {
+	h, err := o.drives.Begin(driveIndex, drivestate.Request{Kind: drivestate.Salvage, Cancel: cancel})
+	if errors.Is(err, drivestate.ErrBusy) {
+		return nil, ErrSalvageInProgress
 	}
-	if o.salvaging == nil {
-		o.salvaging = make(map[int]context.CancelFunc)
-	}
-	o.salvaging[driveIndex] = cancel
-	return true
+	return h, err
 }
 
-func (o *Orchestrator) endSalvage(driveIndex int) {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	delete(o.salvaging, driveIndex)
+// salvageOn returns the salvage running on a drive.
+func (o *Orchestrator) salvageOn(driveIndex int) (drivestate.Work, bool) {
+	d, _ := o.drives.Get(driveIndex)
+	return d.Work(drivestate.Salvage)
 }
 
 // SalvageInProgress reports whether a drive is being salvaged.
@@ -443,9 +424,8 @@ func (o *Orchestrator) endSalvage(driveIndex int) {
 // Exposed because a page that reconnects has missed every event so far, and a
 // salvage runs for hours.
 func (o *Orchestrator) SalvageInProgress(driveIndex int) bool {
-	o.recoveredMu.Lock()
-	defer o.recoveredMu.Unlock()
-	return o.salvaging[driveIndex] != nil
+	_, ok := o.salvageOn(driveIndex)
+	return ok
 }
 
 // broadcastSalvage pushes a salvage phase to the page.
@@ -521,14 +501,10 @@ func (o *Orchestrator) SalvageResumable(discLabel string) bool {
 // Presented as a pause because that is what it is from the outside: ddrescue's
 // map file survives, so starting again continues from the same place.
 func (o *Orchestrator) CancelSalvage(driveIndex int) bool {
-	o.recoveredMu.Lock()
-	cancel := o.salvaging[driveIndex]
-	o.recoveredMu.Unlock()
-	if cancel == nil {
+	if !o.drives.Cancel(driveIndex, drivestate.Salvage) {
 		return false
 	}
 	slog.Info("salvage: paused on request", "drive_index", driveIndex)
-	cancel()
 	return true
 }
 
@@ -540,11 +516,8 @@ func (o *Orchestrator) CancelSalvage(driveIndex int) bool {
 // caller's lock here was a data race that tests never hit, because they always
 // happened to write before the reader started.
 func (o *Orchestrator) salvageResumableFor(driveIndex int) bool {
-	o.recoveredMu.Lock()
-	outputDir, label := o.outputDir, o.salvageLabels[driveIndex]
-	o.recoveredMu.Unlock()
-
-	dir, ok := FindSalvageScratch(outputDir, label)
+	w, _ := o.salvageOn(driveIndex)
+	dir, ok := FindSalvageScratch(o.currentOutputDir(), w.Label)
 	if !ok {
 		return false
 	}
@@ -576,21 +549,15 @@ type SalvageState struct {
 // remember. A reload during a pause used to show nothing at all, stranding
 // hours of recovered data behind a button that offered to start over.
 func (o *Orchestrator) CurrentSalvage() SalvageState {
-	o.recoveredMu.Lock()
-	driveIndex := -1
-	for idx := range o.salvaging {
-		driveIndex = idx
-		break
-	}
-	label := o.salvageLabels[driveIndex]
-	o.recoveredMu.Unlock()
-
-	if driveIndex >= 0 {
-		return SalvageState{
-			Active:     true,
-			DriveIndex: driveIndex,
-			DiscLabel:  label,
-			Resumable:  o.salvageResumableFor(driveIndex),
+	all, _ := o.drives.All()
+	for _, d := range all {
+		if w, ok := d.Work(drivestate.Salvage); ok {
+			return SalvageState{
+				Active:     true,
+				DriveIndex: d.Index(),
+				DiscLabel:  w.Label,
+				Resumable:  o.salvageResumableFor(d.Index()),
+			}
 		}
 	}
 
@@ -740,7 +707,7 @@ func isSalvageMap(rel string) bool {
 // selected titles, chosen audio and subtitle languages and settled on names —
 // all of it recorded against those failed jobs. Finishing the salvage and
 // stopping there sent them back to the beginning.
-func (o *Orchestrator) ripAfterSalvage(driveIndex int, discLabel, outputDir string) int {
+func (o *Orchestrator) ripAfterSalvage(driveIndex int, discLabel, outputDir string, from *recoveredDisc) int {
 	mine := o.SalvageBatch(discLabel)
 	if len(mine) == 0 {
 		slog.Info("salvage: nothing was waiting to be ripped for this disc", "disc", discLabel)
@@ -793,6 +760,7 @@ func (o *Orchestrator) ripAfterSalvage(driveIndex int, discLabel, outputDir stri
 		DuplicateAction: "overwrite",
 		SelectionOpts:   opts,
 		Titles:          titles,
+		copy:            from,
 	})
 	return len(titles)
 }

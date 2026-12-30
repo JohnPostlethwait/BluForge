@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/johnpostlethwait/bluforge/internal/drivemanager"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 )
 
 // A release selection belongs to the disc it was chosen for. Nothing bound it
@@ -157,7 +158,10 @@ func TestAnEmptyDriveDoesNotClearTheSession(t *testing.T) {
 	})
 
 	// A drive that is reporting no disc — transiently or otherwise.
-	drv := drivemanager.NewDriveState(0, "/dev/sr0")
+	state := drivestate.NewStore()
+	state.Attach(0, "/dev/sr0", "")
+	empty, _ := state.Get(0)
+	drv := &empty
 	if drv.DiscName() != "" {
 		t.Fatalf("DiscName = %q, want empty — the test is not set up as intended", drv.DiscName())
 	}
@@ -169,5 +173,24 @@ func TestAnEmptyDriveDoesNotClearTheSession(t *testing.T) {
 	}
 	if session := srv.driveSessions.Get(0); session == nil || session.ReleaseID != "10" {
 		t.Error("the session was cleared by an empty drive reading")
+	}
+}
+
+// Both discs of a set can answer to one label, and a disc can have none. The
+// load tells them apart where the label cannot.
+func TestASelectionDoesNotFollowADiscOfTheSameName(t *testing.T) {
+	mgr := drivemanager.NewManager(&driveWithDiscExecutor{discName: "PERFECT_BLUE"}, func(drivemanager.DriveEvent) {})
+	mgr.Refresh(context.Background())
+	srv := newTestServer(t, mgr)
+	drv := mgr.GetDrive(0)
+	srv.driveSessions.Set(0, &DriveSession{Load: drv.Load(), DiscLabel: "PERFECT_BLUE", ReleaseID: "10"})
+	if got := srv.buildDriveStore(0, drv); got.SelectedRelease == nil {
+		t.Fatal("the selection was dropped for the disc it was made for")
+	}
+
+	load, _ := mgr.State().Arrive(0)
+	_ = mgr.State().Identified(0, load, "PERFECT_BLUE", "test")
+	if got := srv.buildDriveStore(0, mgr.GetDrive(0)); got.SelectedRelease != nil {
+		t.Error("the first disc's match is shown for the second")
 	}
 }

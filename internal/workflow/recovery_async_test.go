@@ -94,6 +94,7 @@ func setupAsyncWithBroadcast(t *testing.T, broadcast func(string, string)) (*Orc
 			return discRoot, func() {}, nil
 		}),
 	})
+	orch.InjectDisc(0, "")
 	orch.SetOutputDir(output)
 
 	// Recovery is detached from the caller by design, so it can still be writing

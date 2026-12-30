@@ -53,7 +53,7 @@ func TestASalvagesTitlesAreReachableAfterwards(t *testing.T) {
 
 	// The disc is known before a salvage can be asked for: the drive reported it
 	// on insert, and the page that carries the button reports it on every render.
-	orch.SetDriveDisc(0, "DEADPOOL_2")
+	orch.InjectDisc(0, "DEADPOOL_2")
 
 	if err := orch.StartSalvage(0); err != nil {
 		t.Fatalf("StartSalvage: %v", err)
@@ -68,7 +68,7 @@ func TestASalvagesTitlesAreReachableAfterwards(t *testing.T) {
 	// The drive still holds the disc it always held, and the page asks by index.
 	deadline := time.Now().Add(asyncDeadline)
 	for time.Now().Before(deadline) {
-		orch.SetDriveDisc(0, "DEADPOOL_2")
+		orch.InjectDisc(0, "DEADPOOL_2")
 		if scan := orch.GetCachedScanByDrive(0); scan != nil {
 			if len(scan.Titles) != 1 {
 				t.Fatalf("got %d titles, want the 1 the salvage recovered", len(scan.Titles))

@@ -25,7 +25,7 @@ func newScanResultServer(t *testing.T) (*Server, *db.Store, string) {
 	srv.echo.GET("/drives/:id/scan", srv.handleDriveScanResult)
 
 	scan := cachedDiscScan("SOME_DISC", "00800.mpls")
-	orch.SetDriveDisc(0, "SOME_DISC")
+	orch.InjectDisc(0, "SOME_DISC")
 	orch.InjectCachedScan(0, scan)
 
 	srv.driveSessions.Set(0, &DriveSession{

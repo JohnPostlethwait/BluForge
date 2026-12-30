@@ -31,7 +31,7 @@ func newScanServer(t *testing.T, scanner workflow.DiscScanner) (*Server, *workfl
 	mgr := drivemanager.NewManager(&driveWithDiscExecutor{discName: "SOME_DISC"}, func(drivemanager.DriveEvent) {})
 	mgr.Refresh(context.Background())
 
-	orch := workflow.NewOrchestrator(workflow.OrchestratorDeps{Scanner: scanner})
+	orch := workflow.NewOrchestrator(workflow.OrchestratorDeps{Scanner: scanner, Drives: mgr.State()})
 	srv := newTestServer(t, mgr)
 	srv.orchestrator = orch
 	srv.echo.POST("/drives/:id/scan", srv.handleDriveScan)

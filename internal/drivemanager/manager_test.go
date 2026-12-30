@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/johnpostlethwait/bluforge/internal/drives"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
 
@@ -264,10 +265,10 @@ func TestDrivesAreFoundAndIdentified(t *testing.T) {
 
 	m.refreshSlots(context.Background(), true)
 
-	if d := m.GetDrive(1); d == nil || d.State() != StateDetected || d.DiscName() != "EARTHQUAKE_UPK1" {
+	if d := m.GetDrive(1); d == nil || d.State() != drivestate.Ready || d.DiscName() != "EARTHQUAKE_UPK1" {
 		t.Errorf("drive 1 = %+v, want Earthquake detected", d)
 	}
-	if d := m.GetDrive(2); d == nil || d.State() != StateEmpty {
+	if d := m.GetDrive(2); d == nil || d.State() != drivestate.Empty {
 		t.Errorf("drive 2 = %+v, want empty", d)
 	}
 	ev, ok := rec.last(EventDiscInserted)
@@ -496,8 +497,8 @@ func TestAnArrivedDiscWaitsForTheDriveToBeReady(t *testing.T) {
 	if n := src.identifies(); n != before {
 		t.Fatalf("makemkvcon was started %d times on a drive that was not ready", n-before)
 	}
-	if got := m.GetDrive(1).State(); got != StateReading {
-		t.Errorf("state while waiting = %q, want %q", got, StateReading)
+	if got := m.GetDrive(1).State(); got != drivestate.Reading {
+		t.Errorf("state while waiting = %q, want %q", got, drivestate.Reading)
 	}
 
 	src.setReady("/dev/sr1")
@@ -544,8 +545,8 @@ func TestADiscPulledBeforeTheDriveIsReadyIsNotRead(t *testing.T) {
 	if n := src.identifies(); n != before {
 		t.Errorf("identified %d times, want 0", n-before)
 	}
-	if got := m.GetDrive(1).State(); got != StateEmpty {
-		t.Errorf("state = %q, want %q", got, StateEmpty)
+	if got := m.GetDrive(1).State(); got != drivestate.Empty {
+		t.Errorf("state = %q, want %q", got, drivestate.Empty)
 	}
 }
 
@@ -614,26 +615,26 @@ func arriveOn(t *testing.T, src *fakeSource, insert func()) (*Manager, *recorder
 // disc for all of it, rather than looking empty with a disc in it.
 func TestADiscBeingIdentifiedShowsAsReading(t *testing.T) {
 	src := newFakeSource()
-	m, rec := arriveOn(t, src, func() { src.setDisc(1, "IP_MAN_3") })
-
+	stall := make(chan struct{})
+	m, rec := arriveOn(t, src, func() {
+		src.setDisc(1, "IP_MAN_3")
+		src.mu.Lock()
+		src.stall = stall
+		src.mu.Unlock()
+	})
+	if got := m.GetDrive(1); got.State() != drivestate.Reading || !got.HasDisc() {
+		t.Errorf("while identifying: state = %q, disc %v", got.State(), got.HasDisc())
+	}
+	close(stall)
 	eventually(t, func() bool { return rec.count(EventDiscInserted) == 1 }, "the disc to be announced")
-	rec.mu.Lock()
-	sawReading := false
-	for _, ev := range rec.events {
-		if ev.Type == EventStateChange && ev.DriveIndex == 1 && ev.State == StateReading {
-			sawReading = true
-		}
-	}
-	rec.mu.Unlock()
-	if !sawReading {
-		t.Error("the drive never reported it was reading the disc")
-	}
-	if got := m.GetDrive(1).State(); got != StateDetected {
-		t.Errorf("state = %q, want %q", got, StateDetected)
+	if got := m.GetDrive(1).State(); got != drivestate.Ready {
+		t.Errorf("state = %q, want %q", got, drivestate.Ready)
 	}
 }
 
-// An identify that fails leaves the drive empty, never stuck reading.
+// An identify that fails does not leave the drive reading for good, and does not
+// make the disc vanish: the drive said it is there. Nothing is announced, so
+// auto-rip does not start on a disc makemkvcon could not even name.
 func TestAFailedIdentifyDoesNotLeaveTheDriveReading(t *testing.T) {
 	src := newFakeSource()
 	m, rec := arriveOn(t, src, func() {
@@ -642,8 +643,13 @@ func TestAFailedIdentifyDoesNotLeaveTheDriveReading(t *testing.T) {
 		src.mu.Unlock()
 	})
 
-	eventually(t, func() bool { return m.GetDrive(1).State() == StateEmpty && rec.count(EventStateChange) >= 2 },
-		"the drive to go back to empty")
+	eventually(t, func() bool { return m.GetDrive(1).State() == drivestate.Ready }, "the identify to end")
+	if d := m.GetDrive(1); !d.HasDisc() || d.DiscText() != "Disc with no name" {
+		t.Errorf("the disc is shown as %q", d.DiscText())
+	}
+	if rec.count(EventDiscInserted) != 0 {
+		t.Error("announced a disc that could not be identified")
+	}
 }
 
 // A disc swapped in while the last disc's identify is still winding down from
@@ -683,8 +689,8 @@ func TestASwapDuringAnIdentifyIsStillIdentified(t *testing.T) {
 		ev, ok := rec.last(EventDiscInserted)
 		return ok && ev.DiscName == "IP_MAN_2"
 	}, "the swapped-in disc to be announced")
-	if got := m.GetDrive(1).State(); got != StateDetected {
-		t.Errorf("state = %q, want %q", got, StateDetected)
+	if got := m.GetDrive(1).State(); got != drivestate.Ready {
+		t.Errorf("state = %q, want %q", got, drivestate.Ready)
 	}
 }
 
@@ -701,7 +707,7 @@ func TestAnArrivedDiscIsNeverAskedAboutTwice(t *testing.T) {
 			m, _ := arriveOn(t, src, func() { insert(src) })
 			// One identify at startup, one for the disc.
 			eventually(t, func() bool {
-				return src.identifies() == 2 && m.GetDrive(1).State() == StateEmpty
+				return src.identifies() == 2 && m.GetDrive(1).State() == drivestate.Ready
 			}, "the identify to end")
 			for i := 0; i < 3; i++ {
 				m.watchOnce(context.Background()).Wait()
@@ -727,8 +733,8 @@ func TestABlankNameIsAskedAgainOnceTheDriveIsQuiet(t *testing.T) {
 	if n := src.identifies(); n != 2 {
 		t.Fatalf("makemkvcon was run again while the drive was being read")
 	}
-	if got := m.GetDrive(1).State(); got != StateReading {
-		t.Errorf("state while waiting = %q, want %q", got, StateReading)
+	if got := m.GetDrive(1).State(); got != drivestate.Reading {
+		t.Errorf("state while waiting = %q, want %q", got, drivestate.Reading)
 	}
 
 	src.setBusy("/dev/sr1", false)
@@ -749,8 +755,8 @@ func TestADiscWithNoNameIsStillDetected(t *testing.T) {
 	if n := src.identifies(); n != 3 {
 		t.Errorf("asked about the disc %d times, want 2", n-1)
 	}
-	if got := m.GetDrive(1).State(); got != StateDetected {
-		t.Errorf("state = %q, want %q", got, StateDetected)
+	if got := m.GetDrive(1).State(); got != drivestate.Ready {
+		t.Errorf("state = %q, want %q", got, drivestate.Ready)
 	}
 }
 
@@ -791,8 +797,8 @@ func TestAnEmptyDriveIsAskedOnce(t *testing.T) {
 	if n != 1 {
 		t.Errorf("identified %d times, want 1", n)
 	}
-	if got := m.GetDrive(1).State(); got != StateEmpty {
-		t.Errorf("state = %q, want %q", got, StateEmpty)
+	if got := m.GetDrive(1).State(); got != drivestate.Empty {
+		t.Errorf("state = %q, want %q", got, drivestate.Empty)
 	}
 }
 
@@ -818,37 +824,6 @@ func TestABusyDriveIsNotAnEject(t *testing.T) {
 	}
 }
 
-// SetDriveState reports a state nothing physical can: recovery.
-func TestSetDriveStateAnnouncesIt(t *testing.T) {
-	src := newFakeSource()
-	src.attach(1, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "EARTHQUAKE_UPK1")
-	rec := &recorder{}
-	m := NewManager(src, rec.on)
-	m.refreshSlots(context.Background(), true)
-
-	m.SetDriveState(1, StateRecovering)
-	ev, ok := rec.last(EventStateChange)
-	if !ok || ev.State != StateRecovering || ev.DevicePath != "/dev/sr1" {
-		t.Errorf("state change = %+v", ev)
-	}
-}
-
-// A recovery ends by setting its drive back to "detected". If the disc left
-// while it ran, that showed a disc in an empty drive.
-func TestDetectedIsNotTakenForADriveWithNoDisc(t *testing.T) {
-	src := newFakeSource()
-	src.attach(1, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "")
-	src.setStatus("/dev/sr1", drives.StatusNoDisc)
-	m := NewManager(src, (&recorder{}).on)
-	m.refreshSlots(context.Background(), true)
-
-	m.SetDriveState(1, StateRecovering)
-	m.SetDriveState(1, StateDetected)
-	if got := m.GetDrive(1).State(); got != StateEmpty {
-		t.Errorf("state = %q, want %q", got, StateEmpty)
-	}
-}
-
 // The log alone has to explain the state on the page: what the drive said, and
 // each state change with its reason.
 func TestTheLogExplainsADiscsArrival(t *testing.T) {
@@ -863,7 +838,7 @@ func TestTheLogExplainsADiscsArrival(t *testing.T) {
 	for _, want := range []string{
 		`msg="drive: status" drive_index=1 device=/dev/sr1 was="no disc" now="disc ok"`,
 		`from=empty to=reading reason="a disc arrived"`,
-		`from=reading to=detected reason="makemkvcon reports a disc"`,
+		`from=reading to=ready reason="makemkvcon reports a disc"`,
 	} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("log lacks %s\n%s", want, buf.String())
@@ -916,4 +891,49 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// makemkvcon called the drive empty at startup, but the drive has a disc. The
+// watcher only looked for changes, so a disc that was there from the start and
+// missed once stayed missed until it was taken out and put back.
+func TestADiscMissedAtStartupIsFound(t *testing.T) {
+	src := newFakeSource()
+	src.attach(1, "BD-RE PIONEER BDR-XD08U 1.04 SER1", "")
+	src.setStatus("/dev/sr1", drives.StatusUnknown)
+	rec := &recorder{}
+	m := NewManager(src, rec.on)
+	now := time.Unix(0, 0)
+	m.now = func() time.Time { return now }
+	m.refreshSlots(context.Background(), true)
+
+	src.setDisc(1, "AKIRA")
+	src.setStatus("/dev/sr1", drives.StatusDiscOK)
+	m.watchOnce(context.Background()).Wait()
+	now = now.Add(3 * time.Second)
+	m.watchOnce(context.Background()).Wait()
+	eventually(t, func() bool { return rec.count(EventDiscInserted) == 1 }, "the disc to be found")
+	if got := m.GetDrive(1).DiscName(); got != "AKIRA" {
+		t.Errorf("disc = %q", got)
+	}
+}
+
+// Two discs of a set share a label. Swapping them is still a swap.
+func TestASwapForADiscOfTheSameNameIsANewDisc(t *testing.T) {
+	src := newFakeSource()
+	m, rec := arriveOn(t, src, func() { src.setDisc(1, "PERFECT_BLUE") })
+	eventually(t, func() bool { return rec.count(EventDiscInserted) == 1 }, "the first disc")
+	first := m.GetDrive(1).Load()
+
+	now := time.Unix(10, 0)
+	m.now = func() time.Time { return now }
+	for _, st := range []drives.Status{drives.StatusTrayOpen, drives.StatusDiscOK} {
+		src.setStatus("/dev/sr1", st)
+		m.watchOnce(context.Background()).Wait()
+		now = now.Add(3 * time.Second)
+		m.watchOnce(context.Background()).Wait()
+	}
+	eventually(t, func() bool { return rec.count(EventDiscInserted) == 2 }, "the second disc")
+	if m.GetDrive(1).Load() == first {
+		t.Error("the second disc was taken for the first")
+	}
 }

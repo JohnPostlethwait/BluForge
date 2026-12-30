@@ -152,17 +152,22 @@ nav {
   color: var(--text-muted);
 }
 
-.badge-reading {
+.badge-reading,
+.badge-scanning {
   background-color: #0c2a4a;
   color: #93c5fd;
 }
 
-.badge-identified {
+.badge-identified,
+.badge-ready {
   background-color: #1e4620;
   color: #86efac;
 }
 
-.badge-ripping {
+.badge-ripping,
+.badge-recovering,
+.badge-salvaging,
+.badge-stopping {
   background-color: #3b2300;
   color: var(--warning);
 }

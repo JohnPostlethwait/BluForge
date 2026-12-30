@@ -14,7 +14,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
-	"github.com/johnpostlethwait/bluforge/internal/drivemanager"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/ripper"
 	"github.com/johnpostlethwait/bluforge/internal/workflow"
@@ -46,14 +46,18 @@ func parseDriveIndex(c echo.Context) (int, error) {
 //
 // The page render and the state endpoint both use it, so a client that has
 // lost its event stream and resyncs sees exactly what a fresh page load would.
-func (s *Server) buildDriveStore(idx int, drv *drivemanager.DriveStateMachine) DriveStoreJSON {
+func (s *Server) buildDriveStore(idx int, drv *drivestate.Drive) DriveStoreJSON {
 	cfg := s.GetConfig()
+	_, version := s.driveMgr.State().All()
 
 	// Build Alpine store hydration JSON.
 	driveStore := DriveStoreJSON{
 		DriveIndex:        idx,
 		DriveName:         drv.DriveName(),
 		DiscName:          drv.DiscName(),
+		DiscText:          drv.DiscText(),
+		Load:              drv.Load(),
+		Version:           version,
 		State:             string(drv.State()),
 		CurrentStep:       1,
 		Titles:            make([]TitleJSON, 0),
@@ -67,36 +71,16 @@ func (s *Server) buildDriveStore(idx int, drv *drivemanager.DriveStateMachine) D
 		PreferredSubtitleLangs: splitLangCodesSlice(cfg.PreferredSubtitleLangs),
 	}
 
-	// Say what is in the drive before asking anything about it.
-	//
-	// Everything below looks things up by drive index — the cached scan, the
-	// repaired copy — and both are really keyed by disc. The orchestrator learns
-	// the disc from events, and an event can be missed or simply not have
-	// happened yet after a restart. This is the same fact taken from the drive
-	// itself, so the answers below are right even then.
-	if s.orchestrator != nil {
-		s.orchestrator.SetDriveDisc(idx, drv.DiscName())
-	}
-
-	// Drop a session that belongs to a disc which is no longer in the drive.
-	//
-	// The release, the search behind it and the titles named from it all
-	// describe one disc. Clearing them was left to events, and both of them miss
-	// an ordinary swap: an eject is only believed after the drive reports empty
-	// for a continuous 30s, which taking one disc out and putting the next in
-	// never reaches, and the orchestrator's disc-changed callback fires only
-	// from a scan that has a previous scan to compare against — which the insert
-	// has just invalidated. Ripping Akira and loading the next disc showed
-	// "Matched: Akira (1988)" on that disc's page.
-	//
-	// Asking the drive is what the block above already does, for the same
-	// reason, and it holds whether or not any event arrived.
-	if session, ok := s.driveSessions.Snapshot(idx); ok &&
-		session.DiscLabel != "" && drv.DiscName() != "" &&
-		session.DiscLabel != drv.DiscName() {
-		slog.Info("dropping a drive session bound to a disc that is no longer in the drive",
-			"drive_index", idx, "session_disc", session.DiscLabel, "drive_disc", drv.DiscName())
-		s.driveSessions.Clear(idx)
+	// Drop a session that belongs to a disc which is no longer in the drive. The
+	// release, the search behind it and the titles named from it all describe one
+	// disc.
+	if session, ok := s.driveSessions.Snapshot(idx); ok {
+		if _, current := s.sessionFor(*drv); !current {
+			slog.Info("dropping a drive session bound to a disc that is no longer in the drive",
+				"drive_index", idx, "session_disc", session.DiscLabel, "session_load", session.Load,
+				"drive_disc", drv.DiscName(), "load", drv.Load())
+			s.driveSessions.Clear(idx)
+		}
 	}
 
 	// Check for an existing disc mapping (from a previous rip of this disc).
@@ -220,13 +204,9 @@ func (s *Server) buildDriveStore(idx int, drv *drivemanager.DriveStateMachine) D
 
 	// Compute the wizard step based on current state.
 	// Step 1: Search, Step 2: Select Release, Step 3: Scan, Step 4: Review Titles, Step 5: Rip
-	if s.ripEngine != nil {
-		for _, j := range s.ripEngine.ActiveJobs() {
-			if j.DriveIndex == idx {
-				driveStore.RipActive = true
-				driveStore.ActiveJobCount++
-			}
-		}
+	if _, ok := drv.Work(drivestate.Rip); ok {
+		driveStore.RipActive = true
+		driveStore.ActiveJobCount = 1
 	}
 	if driveStore.RipActive {
 		driveStore.CurrentStep = 5
@@ -332,7 +312,7 @@ func (s *Server) handleDriveSearch(c echo.Context) error {
 	// Bind the results to the disc they were searched for, so a swap does not
 	// leave the previous disc's candidate list on the new disc's page.
 	if drv := s.driveMgr.GetDrive(idx); drv != nil {
-		s.driveSessions.SetDiscLabel(idx, drv.DiscName())
+		s.driveSessions.SetDisc(idx, drv.Load(), drv.DiscName())
 	}
 	return c.JSON(http.StatusOK, jsonRows)
 }
@@ -417,24 +397,38 @@ func (s *Server) handleDriveRip(c echo.Context) error {
 
 	// The disc the page was built from has to still be the disc in the drive.
 	//
-	// This name arrives in the form, and it used to be taken on trust — along
-	// with the cached scan and the release selection built around it. Swapping
-	// discs between rendering the page and pressing Rip, which is what working
-	// through a box set looks like, ripped the new disc into the previous
-	// disc's filenames and saved a mapping asserting it was that film. Nothing
-	// downstream could notice: every identifier in play described the disc that
-	// had just come out.
-	//
-	// Only a disagreement counts. A disc with no volume label, or a form that
-	// carries no name, cannot be compared and is not evidence of a swap.
+	// The page says which one it was by its load. Swapping discs between
+	// rendering the page and pressing Rip, which is what working through a box
+	// set looks like, used to rip the new disc into the previous disc's
+	// filenames. The name is compared too, for a form that carries no load.
 	discName := c.FormValue("disc_name")
+	var load drivestate.LoadID
+	if v := c.FormValue("load"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, "invalid load")
+		}
+		load = drivestate.LoadID(n)
+	}
 	if drv := s.driveMgr.GetDrive(idx); drv != nil {
 		inDrive := drv.DiscName()
-		if discName != "" && inDrive != "" && discName != inDrive {
+		if (load != 0 && load != drv.Load()) || (discName != "" && inDrive != "" && discName != inDrive) {
 			slog.Warn("refusing a rip for a disc that is no longer in the drive",
-				"drive_index", idx, "form_disc", discName, "drive_disc", inDrive)
+				"drive_index", idx, "form_disc", discName, "form_load", load,
+				"drive_disc", inDrive, "load", drv.Load())
+			was := discName
+			if was == "" {
+				was = "The disc these titles came from"
+			}
+			if !drv.HasDisc() {
+				return redirectDriveError(c, idx, was+" is no longer in the drive. Put it back to rip it.")
+			}
+			now := inDrive
+			if now == "" {
+				now = "another disc"
+			}
 			return redirectDriveError(c, idx, fmt.Sprintf(
-				"%s is no longer in the drive — %s is. Re-scan before ripping.", discName, inDrive))
+				"%s is no longer in the drive — %s is. Re-scan before ripping.", was, now))
 		}
 		// The drive is the authority on what it holds, so prefer its name when
 		// the form did not carry one.
@@ -473,6 +467,7 @@ func (s *Server) handleDriveRip(c echo.Context) error {
 
 	params := workflow.ManualRipParams{
 		DriveIndex:      idx,
+		Load:            load,
 		DiscName:        discName,
 		DiscKey:         discKey,
 		Titles:          titles,
@@ -544,7 +539,12 @@ func (s *Server) handleDriveScan(c echo.Context) error {
 	//
 	// Fetching the titles of a scan that already finished is a different request
 	// — GET on this path — so this costs nothing the user did not ask for.
-	if err := s.orchestrator.StartRescan(idx); err != nil && !errors.Is(err, workflow.ErrScanInProgress) {
+	err = s.orchestrator.StartRescan(idx)
+	if errors.Is(err, drivestate.ErrNoDisc) || errors.Is(err, drivestate.ErrNoDrive) {
+		slog.Warn("scan refused", "drive_index", idx, "reason", err)
+		return echo.NewHTTPError(http.StatusConflict, err.Error())
+	}
+	if err != nil && !errors.Is(err, workflow.ErrScanInProgress) {
 		slog.Error("could not start disc scan", "drive_index", idx, "error", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("disc scan failed: %v", err))
 	}

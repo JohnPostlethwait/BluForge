@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 	"github.com/johnpostlethwait/bluforge/internal/organizer"
 	"github.com/johnpostlethwait/bluforge/internal/workflow"
@@ -182,12 +183,17 @@ func findDiscForRelease(items []discdb.MediaItem, releaseID string, discID strin
 
 // DriveJSON is the JSON representation of a drive for Alpine.js stores.
 type DriveJSON struct {
-	Index        int    `json:"index"`
-	Name         string `json:"name"`
-	DiscName     string `json:"discName"`
-	State        string `json:"state"`
-	WorkflowStep int    `json:"workflowStep"` // 0=no disc, 1-5=wizard step
-	RipProgress  int    `json:"ripProgress"`  // -1=not ripping, 0-100=progress
+	Index    int    `json:"index"`
+	Name     string `json:"name"`
+	DiscName string `json:"discName"`
+	// DiscText says what is in the drive, in words: the disc's name, "No disc",
+	// "Disc with no name". The page prints it as it is.
+	DiscText string `json:"discText"`
+	// Load identifies the disc for as long as it is in the drive. 0 is no disc.
+	Load         drivestate.LoadID `json:"load"`
+	State        string            `json:"state"`
+	WorkflowStep int               `json:"workflowStep"` // 0=no disc, 1-5=wizard step
+	RipProgress  int               `json:"ripProgress"`  // -1=not ripping, 0-100=progress
 }
 
 // StreamJSON is the JSON representation of a single audio/video/subtitle stream.
@@ -274,6 +280,9 @@ type DriveStoreJSON struct {
 	DriveIndex        int                  `json:"driveIndex"`
 	DriveName         string               `json:"driveName"`
 	DiscName          string               `json:"discName"`
+	DiscText          string               `json:"discText"`
+	Load              drivestate.LoadID    `json:"load"`
+	Version           int64                `json:"version"`
 	State             string               `json:"state"`
 	CurrentStep       int                  `json:"currentStep"`
 	Scanning          bool                 `json:"scanning"`
@@ -351,6 +360,8 @@ type DashboardJobJSON struct {
 
 // DrivesStoreJSON is the Alpine.store('drives') shape for the dashboard page.
 type DrivesStoreJSON struct {
+	// Version orders this against drive-update events: a lower one is older.
+	Version        int64              `json:"version"`
 	Ready          bool               `json:"ready"`
 	List           []DriveJSON        `json:"list"`
 	ActiveCount    int                `json:"activeCount"`

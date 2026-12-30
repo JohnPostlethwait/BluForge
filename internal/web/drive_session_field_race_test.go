@@ -11,7 +11,7 @@ import (
 )
 
 // DriveSessionStore.Get hands out the live pointer, and SetSearchResults,
-// SetRawSearchResults and SetDiscLabel mutate the fields of that same object.
+// SetRawSearchResults and SetDisc mutate the fields of that same object.
 // A page render reading those fields off a Get is therefore racing every
 // concurrent search on the same drive — one browser tab searching while another
 // loads the page is enough.
@@ -54,7 +54,7 @@ func TestBuildDriveStoreDoesNotRaceWithASearch(t *testing.T) {
 				{MediaTitle: fmt.Sprintf("result-%d", n)},
 			})
 			srv.driveSessions.SetRawSearchResults(0, []discdb.MediaItem{{Title: "raw"}})
-			srv.driveSessions.SetDiscLabel(0, "SESSION_DISC")
+			srv.driveSessions.SetDisc(0, 0, "SESSION_DISC")
 		}
 	}()
 

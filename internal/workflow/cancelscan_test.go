@@ -13,6 +13,7 @@ import (
 func TestCancelScanStopsRunningScan(t *testing.T) {
 	scanner := newSlowScanner()
 	orch := NewOrchestrator(OrchestratorDeps{Scanner: scanner})
+	orch.InjectDisc(0, "")
 	defer close(scanner.release)
 
 	go func() { _, _ = orch.ScanDisc(context.Background(), 0) }()

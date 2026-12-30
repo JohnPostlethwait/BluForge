@@ -51,6 +51,7 @@ func (s *Server) handleDriveSelectAlpine(c echo.Context) error {
 	// later swap cannot leave it applying to whatever comes next.
 	s.driveSessions.Set(idx, &DriveSession{
 		DiscLabel:         drv.DiscName(),
+		Load:              drv.Load(),
 		MediaItemID:       req.MediaItemID,
 		ReleaseID:         req.ReleaseID,
 		DiscID:            req.DiscID,

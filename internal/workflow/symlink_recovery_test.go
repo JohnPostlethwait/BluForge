@@ -44,6 +44,8 @@ func setupSymlinkRecovery(t *testing.T) (*Orchestrator, *fakeBackupper, string, 
 			return discRoot, func() { unmounted = true }, nil
 		}),
 	})
+	orch.InjectDisc(0, "")
+	orch.InjectDisc(2, "")
 	orch.SetOutputDir(output)
 
 	return orch, backupper, output, &unmounted

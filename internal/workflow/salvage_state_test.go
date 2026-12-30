@@ -62,18 +62,17 @@ func TestSalvageResumableIsSafeUnderConcurrentAccess(t *testing.T) {
 		t.Fatalf("write map: %v", err)
 	}
 
+	work, err := orch.beginSalvage(0, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
 			if n%2 == 0 {
-				orch.recoveredMu.Lock()
-				if orch.salvageLabels == nil {
-					orch.salvageLabels = make(map[int]string)
-				}
-				orch.salvageLabels[0] = "RAMBO_DISC2"
-				orch.recoveredMu.Unlock()
+				work.Label("RAMBO_DISC2")
 				return
 			}
 			orch.salvageResumableFor(0)
@@ -89,15 +88,19 @@ func TestSalvageResumableIsSafeUnderConcurrentAccess(t *testing.T) {
 func TestSalvageClaimsAreIndependentPerDrive(t *testing.T) {
 	orch, _, _ := setupOrchestratorWithScanner(t, &mockDriveExecutor{})
 
+	orch.InjectDisc(1, "")
+
 	var firstCancelled, secondCancelled bool
-	if !orch.beginSalvage(0, func() { firstCancelled = true }) {
-		t.Fatal("could not claim drive 0")
+	first, err := orch.beginSalvage(0, func() { firstCancelled = true })
+	if err != nil {
+		t.Fatalf("could not claim drive 0: %v", err)
 	}
-	if !orch.beginSalvage(1, func() { secondCancelled = true }) {
-		t.Fatal("claiming drive 1 was refused while drive 0 was busy")
+	second, err := orch.beginSalvage(1, func() { secondCancelled = true })
+	if err != nil {
+		t.Fatalf("claiming drive 1 was refused while drive 0 was busy: %v", err)
 	}
-	if orch.beginSalvage(0, func() {}) {
-		t.Error("drive 0 was claimed twice")
+	if _, err := orch.beginSalvage(0, func() {}); err != ErrSalvageInProgress {
+		t.Errorf("claiming drive 0 twice = %v, want ErrSalvageInProgress", err)
 	}
 
 	if !orch.CancelSalvage(0) {
@@ -113,8 +116,8 @@ func TestSalvageClaimsAreIndependentPerDrive(t *testing.T) {
 		t.Error("drive 1 stopped when drive 0 was cancelled")
 	}
 
-	orch.endSalvage(0)
-	orch.endSalvage(1)
+	first.End()
+	second.End()
 	if orch.SalvageInProgress(0) || orch.SalvageInProgress(1) {
 		t.Error("a released claim still reports a salvage in progress")
 	}

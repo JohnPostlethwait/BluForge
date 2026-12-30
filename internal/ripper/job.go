@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
 
@@ -112,6 +113,10 @@ type Job struct {
 	// from its stripped backup folder instead. Not serialized — the UI groups
 	// jobs by drive either way.
 	Source makemkv.Source `json:"-"`
+	// Load is the disc this title was chosen from. The rip does not start if
+	// another disc is in the drive by the time its turn comes. 0 takes whichever
+	// disc is there.
+	Load drivestate.LoadID `json:"-"`
 	// SelectionOpts holds optional track selection criteria for this job.
 	// Not serialized — used only during rip execution.
 	SelectionOpts *makemkv.SelectionOpts `json:"-"`

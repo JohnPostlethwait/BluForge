@@ -22,6 +22,7 @@ func mkBackupDir(t *testing.T, name string) string {
 // actively being ripped from.
 func TestReleaseAppliesToTheBackupTheJobRetained(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
+	orch.InjectDisc(0, "")
 
 	firstDir := mkBackupDir(t, "first")
 	secondDir := mkBackupDir(t, "second")
@@ -52,6 +53,7 @@ func TestReleaseAppliesToTheBackupTheJobRetained(t *testing.T) {
 // A backup is only removed once every job holding it has finished.
 func TestBackupSurvivesUntilLastJobReleases(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
+	orch.InjectDisc(1, "")
 	dir := mkBackupDir(t, "shared")
 
 	orch.registerRecovered(1, &RecoveredDisc{Dir: dir})
@@ -92,6 +94,7 @@ func TestUnusedBackupRetainedOnReplacement(t *testing.T) {
 // the backup out from under the rip.
 func TestEjectDoesNotRemoveBackupInUse(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
+	orch.InjectDisc(3, "")
 	dir := mkBackupDir(t, "inuse")
 
 	orch.registerRecovered(3, &RecoveredDisc{Dir: dir})

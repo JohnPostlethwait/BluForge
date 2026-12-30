@@ -46,6 +46,7 @@ func TestFailedRipKeepsTheBackup(t *testing.T) {
 
 func TestSuccessfulRipDeletesTheBackup(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(0, "")
 	dir := backupFixture(t, "discarded")
 
 	orch.registerRecovered(0, &RecoveredDisc{Dir: dir, Source: makemkv.FileSource(dir)})
@@ -81,7 +82,8 @@ func TestEjectKeepsTheBackup(t *testing.T) {
 	dir := backupFixture(t, "ejected")
 
 	orch.registerRecovered(1, &RecoveredDisc{Dir: dir, Source: makemkv.FileSource(dir)})
-	orch.ReleaseRecoveredForDrive(1)
+	orch.drives.Leave(1, "tray open")
+	orch.DropEphemeralForDrive(1)
 
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("eject deleted the backup: %v", err)
@@ -125,6 +127,7 @@ func TestBackupsRestoreAfterRestart(t *testing.T) {
 
 	// A new process comes up against the same database.
 	second := NewOrchestrator(OrchestratorDeps{Store: store})
+	second.InjectDisc(1, "")
 	if err := second.RestoreBackups(); err != nil {
 		t.Fatalf("RestoreBackups: %v", err)
 	}

@@ -62,7 +62,7 @@ func TestRescanReadsTheDiscRatherThanTheCache(t *testing.T) {
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 
 	got, err := orch.RescanDisc(context.Background(), 0)
 	if err != nil {
@@ -86,7 +86,7 @@ func TestRescanReplacesTheCachedScan(t *testing.T) {
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 	if _, err := orch.RescanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestADiscChangeUnderTheSameNameIsReported(t *testing.T) {
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 	if _, err := orch.RescanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestRescanningTheSameDiscIsNotADiscChange(t *testing.T) {
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 	if _, err := orch.RescanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestCachedScanInfoDistinguishesCacheFromAFreshRead(t *testing.T) {
 	if _, err := orch.ScanDisc(context.Background(), 0); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	orch.SetDriveDisc(0, "PERFECT_BLUE")
+	orch.InjectDisc(0, "PERFECT_BLUE")
 
 	info := orch.CachedScanInfo(0)
 	if info == nil {

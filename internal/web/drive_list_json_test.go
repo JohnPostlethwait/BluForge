@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/johnpostlethwait/bluforge/internal/drivemanager"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/ripper"
 )
 
@@ -25,7 +26,7 @@ func TestDriveListJSON_IdleDriveIsNotReportedAsRipping(t *testing.T) {
 
 	srv, _ := setupDashboardServer(t, mgr)
 
-	drives := srv.DriveListJSON()
+	drives, _ := srv.DriveListJSON()
 	if len(drives) != 1 {
 		t.Fatalf("expected 1 drive, got %d", len(drives))
 	}
@@ -49,6 +50,7 @@ func TestDriveListJSON_ReportsProgressOfAnActiveRip(t *testing.T) {
 
 	blocker := &blockingRipExecutor{block: make(chan struct{})}
 	engine := ripper.NewEngine(blocker)
+	engine.UseDrives(mgr.State())
 
 	srv, _ := setupDashboardServer(t, mgr)
 	srv.ripEngine = engine
@@ -72,7 +74,7 @@ func TestDriveListJSON_ReportsProgressOfAnActiveRip(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	drives := srv.DriveListJSON()
+	drives, _ := srv.DriveListJSON()
 	if len(drives) != 1 {
 		t.Fatalf("expected 1 drive, got %d", len(drives))
 	}
@@ -85,4 +87,30 @@ func TestDriveListJSON_ReportsProgressOfAnActiveRip(t *testing.T) {
 
 	close(blocker.block)
 	<-jobDone
+}
+
+// 2026-12-29: one card said "detected", "No disc" and "Ripping 25%". The disc
+// had no readable name.
+func TestDriveListJSON_ARippingDriveNeverSaysNoDisc(t *testing.T) {
+	mgr := drivemanager.NewManager(&driveWithDiscExecutor{discName: "TEST_DISC"}, nil)
+	mgr.Refresh(context.Background())
+	state := mgr.State()
+	load, err := state.Arrive(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Identified(0, load, "", "makemkvcon reports a disc"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := state.Begin(0, drivestate.Request{Kind: drivestate.Rip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Progress(25)
+
+	srv, _ := setupDashboardServer(t, mgr)
+	list, _ := srv.DriveListJSON()
+	if d := list[0]; d.State != "ripping" || d.RipProgress != 25 || d.DiscText != "Disc with no name" || d.Load != load {
+		t.Errorf("card = %+v", d)
+	}
 }

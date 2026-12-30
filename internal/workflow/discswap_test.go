@@ -14,7 +14,7 @@ func TestASecondDiscIsNotReadFromTheFirstDiscsCopy(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
 	registerCopy(t, orch, 1, "RAMBO_DISC2")
 
-	orch.SetDriveDisc(1, "INVICTUS")
+	orch.InjectDisc(1, "INVICTUS")
 
 	if src := orch.RecoveredSource(1); src != nil {
 		t.Errorf("a scan of INVICTUS would be served from %s", src.Arg())
@@ -32,24 +32,37 @@ func TestTheSameDiscKeepsReadingItsCopy(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
 	dir := registerCopy(t, orch, 1, "RAMBO_DISC2")
 
-	orch.SetDriveDisc(1, "RAMBO_DISC2")
+	orch.InjectDisc(1, "RAMBO_DISC2")
 
 	if got := orch.RecoveredDir(1); got != dir {
 		t.Errorf("RecoveredDir = %q, want the disc's own copy at %q", got, dir)
 	}
 }
 
-// A drive reporting no disc, or one it has not identified yet, is not evidence
-// the copy is wrong — and unbinding on it would drop the copy in the gap right
-// after a salvage finishes.
-func TestAnUnnamedDiscDoesNotUnbindTheCopy(t *testing.T) {
+// A copy made from a disc is that disc's for as long as it stays in the drive,
+// whether or not either of them has a name.
+func TestAnUnnamedDiscKeepsTheCopyMadeFromIt(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(1, "")
 	dir := registerCopy(t, orch, 1, "RAMBO_DISC2")
-
-	orch.SetDriveDisc(1, "")
 
 	if got := orch.RecoveredDir(1); got != dir {
 		t.Errorf("RecoveredDir = %q, want the copy kept at %q", got, dir)
+	}
+}
+
+// 2026-12-29: a disc whose name could not be read was taken for the disc before
+// it. With a copy of that one on disk, the new disc would have been "ripped"
+// from another film.
+func TestAnUnnamedDiscIsNotReadFromTheLastDiscsCopy(t *testing.T) {
+	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	registerCopy(t, orch, 1, "RAMBO_DISC2")
+	orch.drives.Leave(1, "tray open")
+	orch.InjectDisc(1, "")
+
+	if dir := orch.RecoveredDir(1); dir != "" {
+		t.Errorf("the new disc would be read from %s", dir)
 	}
 }
 
@@ -59,7 +72,7 @@ func TestAnUnboundCopyIsStillOnDiskAndStillDiscardable(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
 	registerCopy(t, orch, 1, "RAMBO_DISC2")
 
-	orch.SetDriveDisc(1, "INVICTUS")
+	orch.InjectDisc(1, "INVICTUS")
 
 	discs := orch.DiscsWithBackup()
 	if len(discs) != 1 || discs[0] != "RAMBO_DISC2" {
@@ -76,12 +89,12 @@ func TestTheOriginalDiscComingBackIsReadFromItsCopyAgain(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
 	dir := registerCopy(t, orch, 1, "RAMBO_DISC2")
 
-	orch.SetDriveDisc(1, "INVICTUS")
+	orch.InjectDisc(1, "INVICTUS")
 	if orch.RecoveredDir(1) != "" {
 		t.Fatal("the copy was still bound while another disc was in the drive")
 	}
 
-	orch.SetDriveDisc(1, "RAMBO_DISC2")
+	orch.InjectDisc(1, "RAMBO_DISC2")
 
 	if got := orch.RecoveredDir(1); got != dir {
 		t.Errorf("RecoveredDir = %q, want the copy back at %q", got, dir)
@@ -95,7 +108,7 @@ func TestTheOriginalDiscComingBackIsReadFromItsCopyAgain(t *testing.T) {
 func TestSettingTheDiscOnAPlainDriveDoesNothing(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
 
-	orch.SetDriveDisc(2, "INVICTUS")
+	orch.InjectDisc(2, "INVICTUS")
 
 	if src := orch.RecoveredSource(2); src != nil {
 		t.Errorf("a drive with no copy is being served %s", src.Arg())
@@ -106,6 +119,7 @@ func TestSettingTheDiscOnAPlainDriveDoesNothing(t *testing.T) {
 // would mark a perfectly good rip as salvaged.
 func TestASecondDiscDoesNotInheritTheSalvageNote(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{Store: storeForTest(t)})
+	orch.InjectDisc(1, "RAMBO_DISC2")
 	dir := backupFixture(t, "RAMBO_DISC2-7a434719")
 	orch.registerRecovered(1, &RecoveredDisc{
 		DiscLabel: "RAMBO_DISC2",
@@ -119,7 +133,7 @@ func TestASecondDiscDoesNotInheritTheSalvageNote(t *testing.T) {
 		t.Fatal("the salvaged copy has no note to begin with")
 	}
 
-	orch.SetDriveDisc(1, "INVICTUS")
+	orch.InjectDisc(1, "INVICTUS")
 
 	if note := orch.salvageNoteForDrive(1); note != "" {
 		t.Errorf("a rip of INVICTUS would be marked: %q", note)

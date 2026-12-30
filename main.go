@@ -20,6 +20,7 @@ import (
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
 	"github.com/johnpostlethwait/bluforge/internal/drivemanager"
 	"github.com/johnpostlethwait/bluforge/internal/drives"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 	"github.com/johnpostlethwait/bluforge/internal/fsutil"
 	"github.com/johnpostlethwait/bluforge/internal/logging"
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
@@ -138,7 +139,11 @@ func main() {
 	org := organizer.New()
 
 	// 9. Create rip engine with onUpdate callback.
+	// The one record of what each drive holds and is doing. The drive manager, the
+	// rip engine and the orchestrator all write to it, and the pages show it.
+	driveState := drivestate.NewStore()
 	ripEngine := ripper.NewEngine(broker)
+	ripEngine.UseDrives(driveState)
 	ripEngine.OnUpdate(func(job *ripper.Job) {
 		slog.Info("rip job update", "drive_index", job.DriveIndex, "status", job.Status, "progress", job.Progress)
 		data, err := json.Marshal(job)
@@ -162,6 +167,7 @@ func main() {
 		Cache:     discdbCache,
 		Backupper: broker,
 		Holder:    broker,
+		Drives:    driveState,
 	})
 	// Recovery writes disc backups under the output directory, so it needs to
 	// know where that is even when triggered from the scan path.
@@ -223,16 +229,31 @@ func main() {
 	// a forward-reference error.
 	var srv *web.Server
 	var driveMgr *drivemanager.Manager
+
+	// Every change to a drive's record goes to the pages as the whole list with
+	// its version, so a page is never left to combine several events into a
+	// state, and never lets an older list replace a newer one.
+	broadcastDrives := func() {
+		if srv == nil || driveMgr == nil {
+			return
+		}
+		list, version := srv.DriveListJSON()
+		data, err := json.Marshal(struct {
+			Ready   bool            `json:"ready"`
+			Version int64           `json:"version"`
+			List    []web.DriveJSON `json:"list"`
+		}{Ready: driveMgr.Ready(), Version: version, List: list})
+		if err != nil {
+			slog.Error("failed to marshal drive update payload", "err", err)
+			return
+		}
+		sseHub.Broadcast(web.SSEEvent{Event: "drive-update", Data: string(data)})
+	}
+	driveState.OnChange(broadcastDrives)
+
 	driveMgr = drivemanager.NewManager(broker, func(ev drivemanager.DriveEvent) {
 		slog.Info("drive event", "type", ev.Type, "drive_index", ev.DriveIndex,
 			"device", ev.DevicePath, "state", ev.State, "disc_name", ev.DiscName)
-		data, err := json.Marshal(ev)
-		if err != nil {
-			slog.Error("failed to marshal drive event", "error", err)
-			return
-		}
-		sseHub.Broadcast(web.SSEEvent{Event: "drive-event", Data: string(data)})
-
 		// Release any mount BluForge holds on this drive the moment the media
 		// changes or the drive goes.
 		//
@@ -273,16 +294,10 @@ func main() {
 			}
 		}
 
-		// Invalidate cached scan when disc changes.
-		if ev.Type == drivemanager.EventDiscEjected || ev.Type == drivemanager.EventDiscInserted {
+		// A scan is kept by the disc it was read from, so another disc never
+		// finds it. This only frees the memory.
+		if ev.Type == drivemanager.EventDiscEjected {
 			orch.InvalidateScan(ev.DriveIndex)
-		}
-
-		// A repaired copy is bound to a drive, and the drive outlives the disc.
-		// Tell the orchestrator what is actually in there now, or a second disc
-		// would keep being read from the first one's copy.
-		if ev.Type == drivemanager.EventDiscInserted {
-			orch.SetDriveDisc(ev.DriveIndex, ev.DiscName)
 		}
 
 		// Clear drive session on eject so stale selection state doesn't persist,
@@ -319,30 +334,13 @@ func main() {
 			}
 		}
 
-		// Broadcast drive-update with full drive list for dashboard Alpine store.
-		//
-		// Built by the server, not here: the dashboard replaces its whole list
-		// from this event, and a payload that omits the rip progress and the
-		// workflow step does not mean "unknown" to the page — it means "ripping,
-		// at 0%" and "no disc". Assembling the four easy fields inline is how a
-		// disc going into one drive blanked the progress bar of a rip running in
-		// another.
-		//
-		// The server is built before polling starts, so this only ever guards
-		// the theoretical case.
+		// Ready to serve the first list: the drives have all been identified.
+		if ev.Type == drivemanager.EventStateChange {
+			broadcastDrives()
+		}
 		if srv == nil {
 			return
 		}
-		driveUpdatePayload := struct {
-			Ready bool            `json:"ready"`
-			List  []web.DriveJSON `json:"list"`
-		}{Ready: driveMgr.Ready(), List: srv.DriveListJSON()}
-		driveUpdateData, err := json.Marshal(driveUpdatePayload)
-		if err != nil {
-			slog.Error("failed to marshal drive update payload", "err", err)
-			return
-		}
-		sseHub.Broadcast(web.SSEEvent{Event: "drive-update", Data: string(driveUpdateData)})
 
 		// Auto-rip: trigger on disc insert when enabled.
 		snapCfg := srv.GetConfig()
@@ -368,18 +366,11 @@ func main() {
 				}
 			}()
 		}
-	})
+	}, drivemanager.WithState(driveState))
 
 	// Drives the user has told BluForge to leave alone are left out from the
 	// first poll. Later changes arrive through the settings page.
 	driveMgr.SetIgnoredDrives(cfg.IgnoredDrives)
-
-	// A drive spending tens of minutes on a disc backup should not read as idle,
-	// so recovery drives the drive state directly. Wired here because it needs
-	// the manager created above.
-	orch.SetDriveStateReporter(func(driveIndex int, state string) {
-		driveMgr.SetDriveState(driveIndex, drivemanager.DriveState(state))
-	})
 
 	// 12. Create web server with all dependencies.
 	srv = web.NewServer(web.ServerDeps{

@@ -20,10 +20,11 @@ func scanOf(disc string, titles int) *makemkv.DiscScan {
 // clears the cache, and that is an event.
 func TestACachedScanIsNotServedForADifferentDisc(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
-	orch.cacheScanFor(1, "RAMBO_DISC2", scanOf("RAMBO_DISC2", 3))
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	orch.cacheScanFor(1, orch.loadIn(1), scanOf("RAMBO_DISC2", 3), false)
 
 	// The drive now holds something else, and the cache was never cleared.
-	orch.SetDriveDisc(1, "INVICTUS")
+	orch.InjectDisc(1, "INVICTUS")
 
 	if got := orch.GetCachedScanByDrive(1); got != nil {
 		t.Errorf("a scan of INVICTUS was answered with %d titles from %q", len(got.Titles), got.DiscName)
@@ -33,9 +34,10 @@ func TestACachedScanIsNotServedForADifferentDisc(t *testing.T) {
 // The disc that was actually scanned still gets its scan.
 func TestACachedScanIsServedForItsOwnDisc(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
-	orch.cacheScanFor(1, "RAMBO_DISC2", scanOf("RAMBO_DISC2", 3))
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	orch.cacheScanFor(1, orch.loadIn(1), scanOf("RAMBO_DISC2", 3), false)
 
-	orch.SetDriveDisc(1, "RAMBO_DISC2")
+	orch.InjectDisc(1, "RAMBO_DISC2")
 
 	got := orch.GetCachedScanByDrive(1)
 	if got == nil || len(got.Titles) != 3 {
@@ -51,8 +53,9 @@ func TestASalvagedScanIsFiledUnderTheDiscNotTheFolder(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
 
 	// What ScanSource makes of a copied folder.
-	orch.cacheScanFor(1, "RAMBO_DISC2", scanOf("BDMV", 2))
-	orch.SetDriveDisc(1, "RAMBO_DISC2")
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	orch.cacheScanFor(1, orch.loadIn(1), scanOf("BDMV", 2), true)
+	orch.InjectDisc(1, "RAMBO_DISC2")
 
 	got := orch.GetCachedScanByDrive(1)
 	if got == nil {
@@ -63,24 +66,38 @@ func TestASalvagedScanIsFiledUnderTheDiscNotTheFolder(t *testing.T) {
 	}
 }
 
-// Before the drive has said what it holds, the old behaviour stands: there is
-// nothing better to answer with, and refusing would lose the titles on a page
-// loaded during startup.
-func TestAnUnreportedDriveStillGetsItsOnlyCachedScan(t *testing.T) {
+// 2026-12-29: a disc whose name could not be read went in after a Sopranos disc.
+// The drive was still taken to hold the Sopranos disc, and the scan was filed
+// under it.
+func TestAnUnnamedDiscDoesNotInheritTheLastDiscsScan(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
-	orch.cacheScanFor(1, "RAMBO_DISC2", scanOf("RAMBO_DISC2", 3))
+	orch.InjectDisc(1, "THE_SOPRANOS_SEASON_3_DISC_3")
+	orch.cacheScanFor(1, orch.loadIn(1), scanOf("THE_SOPRANOS_SEASON_3_DISC_3", 3), false)
+	orch.drives.Leave(1, "tray open")
+	load, _ := orch.drives.Arrive(1)
+	_ = orch.drives.Identified(1, load, "", "makemkvcon reports a disc")
 
-	if got := orch.GetCachedScanByDrive(1); got == nil {
-		t.Error("a drive that has not reported a disc lost its cached scan")
+	if got := orch.GetCachedScanByDrive(1); got != nil {
+		t.Errorf("the new disc was answered with the scan of %q", got.DiscName)
+	}
+	if got := orch.driveDiscName(1); got != "" {
+		t.Errorf("the new disc is called %q", got)
+	}
+
+	// A scan reads the name the drive did not give.
+	orch.cacheScanFor(1, load, scanOf("ZERO_DARK_THIRTY", 2), false)
+	if got := orch.driveDiscName(1); got != "ZERO_DARK_THIRTY" {
+		t.Errorf("after the scan the disc is called %q", got)
 	}
 }
 
 // One drive's cache must never answer for another.
 func TestDrivesDoNotShareCachedScans(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorDeps{})
-	orch.cacheScanFor(1, "RAMBO_DISC2", scanOf("RAMBO_DISC2", 3))
-	orch.SetDriveDisc(1, "RAMBO_DISC2")
-	orch.SetDriveDisc(2, "RAMBO_DISC2")
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	orch.cacheScanFor(1, orch.loadIn(1), scanOf("RAMBO_DISC2", 3), false)
+	orch.InjectDisc(1, "RAMBO_DISC2")
+	orch.InjectDisc(2, "RAMBO_DISC2")
 
 	if got := orch.GetCachedScanByDrive(2); got != nil {
 		t.Error("drive 2 was answered from drive 1's cache")

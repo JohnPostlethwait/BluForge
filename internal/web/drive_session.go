@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/johnpostlethwait/bluforge/internal/discdb"
+	"github.com/johnpostlethwait/bluforge/internal/drivestate"
 )
 
 // DriveSession holds transient per-drive workflow state: the user's selected
@@ -19,7 +20,10 @@ type DriveSession struct {
 	// binding is recorded here and checked against the drive on every render.
 	// Empty on a session created before this field existed, which cannot be
 	// proven stale and is therefore kept.
-	DiscLabel         string
+	DiscLabel string
+	// Load is that disc. It settles what the label cannot: a disc with no name,
+	// and two discs with the same one.
+	Load              drivestate.LoadID
 	MediaItemID       string
 	ReleaseID         string
 	DiscID            string
@@ -112,14 +116,9 @@ func (s *DriveSessionStore) SetRawSearchResults(driveIndex int, items []discdb.M
 	session.RawSearchResults = items
 }
 
-// SetDiscLabel records which disc a session belongs to, creating the session if
-// it does not exist. A session created by a search rather than a selection has
-// no label of its own, and without one it cannot be recognised as stale after a
-// disc swap.
-func (s *DriveSessionStore) SetDiscLabel(driveIndex int, label string) {
-	if label == "" {
-		return
-	}
+// SetDisc records which disc a session belongs to, creating the session if it
+// does not exist.
+func (s *DriveSessionStore) SetDisc(driveIndex int, load drivestate.LoadID, label string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.sessions[driveIndex]
@@ -127,5 +126,16 @@ func (s *DriveSessionStore) SetDiscLabel(driveIndex int, label string) {
 		session = &DriveSession{}
 		s.sessions[driveIndex] = session
 	}
-	session.DiscLabel = label
+	session.Load, session.DiscLabel = load, label
+}
+
+// sessionFor returns the drive's session if it belongs to the disc in it now. A
+// session that does not say which disc it was made for is kept.
+func (s *Server) sessionFor(d drivestate.Drive) (DriveSession, bool) {
+	session, ok := s.driveSessions.Snapshot(d.Index())
+	if !ok || (session.Load != 0 && session.Load != d.Load()) ||
+		(session.DiscLabel != "" && d.DiscName() != "" && session.DiscLabel != d.DiscName()) {
+		return DriveSession{}, false
+	}
+	return session, true
 }
