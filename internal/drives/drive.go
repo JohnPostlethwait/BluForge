@@ -90,6 +90,14 @@ func (d *Drive) Rip(ctx context.Context, titleID int, expectSource, outputDir st
 	if err := d.check(); err != nil {
 		return err
 	}
+	// MakeMKV keeps its speed setting under the drive's ID. A rip without one
+	// still runs, at whatever speed the drive picks.
+	if id, err := d.b.driveID(d.device); err != nil {
+		slog.Warn("drive: could not read its ID; ripping without MakeMKV's speed control",
+			"drive_index", d.idx, "device", d.device, "error", err)
+	} else {
+		ctx = makemkv.WithDriveID(ctx, id)
+	}
 	return d.b.eng.StartRip(ctx, d.source(), titleID, expectSource, outputDir, onEvent, sel)
 }
 

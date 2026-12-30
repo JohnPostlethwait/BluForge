@@ -65,6 +65,9 @@ type Broker struct {
 	// slots lists the drives attached; see Slots.
 	slots func() ([]Slot, error)
 
+	// driveID names a drive as MakeMKV's settings do; see makemkvDriveID.
+	driveID func(device string) (string, error)
+
 	// probe reads a drive's status; see ProbeStatus.
 	probe func(device string) Status
 
@@ -116,6 +119,7 @@ func New(isolate bool, execOpts []makemkv.Option, opts ...Option) *Broker {
 		lanes:        make(map[int]chan struct{}),
 		global:       make(chan struct{}, 1),
 		probe:        probeStatus,
+		driveID:      func(device string) (string, error) { return makemkvDriveID(device, readFeature) },
 		inUse:        make(map[string]int),
 	}
 	for _, o := range opts {

@@ -64,6 +64,9 @@ const straceProgram = "/usr/bin/strace"
 // that returned an error.
 var failedCommandRE = regexp.MustCompile(`\b(status|host_status|driver_status)=0x[0-9a-f]*[1-9a-f]|\bsb_len_wr=[1-9]|\) = -1 E`)
 
+// speedCommandRE matches SET STREAMING (B6) and SET CD SPEED (BB).
+var speedCommandRE = regexp.MustCompile(`cmdp="\\xb[6b]`)
+
 // Trace collects strace output for one operation, across every makemkvcon
 // command it runs.
 type Trace struct {
@@ -73,6 +76,7 @@ type Trace struct {
 	full    bool
 	failed  []string
 	dropped int // failed lines past traceFailedLines
+	speed   int // see SpeedCommands
 
 	// pipes is the open pipe of each command started under this trace, until
 	// the command ends.
@@ -170,6 +174,9 @@ func (t *Trace) add(line string) {
 	if t.next == 0 {
 		t.full = true
 	}
+	if speedCommandRE.MatchString(line) {
+		t.speed++
+	}
 	if strings.HasPrefix(line, "### ") || failedCommandRE.MatchString(line) {
 		if len(t.failed) < traceFailedLines {
 			t.failed = append(t.failed, line)
@@ -177,6 +184,13 @@ func (t *Trace) add(line string) {
 			t.dropped++
 		}
 	}
+}
+
+// SpeedCommands is how many times the drive was told what speed to read at.
+func (t *Trace) SpeedCommands() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.speed
 }
 
 // Failed returns the failed commands recorded, and the command headers.

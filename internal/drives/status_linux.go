@@ -4,6 +4,7 @@ package drives
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"unsafe"
 
@@ -49,6 +50,7 @@ func probeStatus(devicePath string) Status {
 const (
 	sgIO         = 0x2285
 	sgDxferNone  = -1
+	sgDxferFrom  = -3 // SG_DXFER_FROM_DEV
 	sgInterface  = 'S'
 	senseBufSize = 32
 	// turTimeoutMs is the kernel's own timeout for the TEST UNIT READY that
@@ -116,4 +118,45 @@ func probeReady(devicePath string) Readiness {
 	}
 	transport := hdr.hostStatus != 0 || hdr.driverStatus&^driverSense != 0
 	return readinessFrom(hdr.status, transport, sense[:hdr.sbLenWr])
+}
+
+// readFeature sends GET CONFIGURATION for one feature and returns the drive's
+// whole answer. The kernel allows it on a node opened for reading.
+func readFeature(devicePath string, feature uint16) ([]byte, error) {
+	fd, err := unix.Open(devicePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	defer unix.Close(fd)
+
+	buf := new([256]byte)
+	cdb := &[10]byte{0: 0x46, 2: byte(feature >> 8), 3: byte(feature), 7: byte(len(buf) >> 8), 8: byte(len(buf) & 0xff)}
+	sense := new([senseBufSize]byte)
+	hdr := &sgIOHdr{
+		interfaceID:    sgInterface,
+		dxferDirection: sgDxferFrom,
+		cmdLen:         uint8(len(cdb)),
+		mxSbLen:        senseBufSize,
+		dxferLen:       uint32(len(buf)),
+		dxferp:         unsafe.Pointer(buf),
+		cmdp:           unsafe.Pointer(cdb),
+		sbp:            unsafe.Pointer(sense),
+		timeout:        turTimeoutMs,
+	}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(sgIO), uintptr(unsafe.Pointer(hdr)))
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(cdb)
+	runtime.KeepAlive(sense)
+	if errno != 0 {
+		return nil, fmt.Errorf("SG_IO: %w", errno)
+	}
+	transport := hdr.hostStatus != 0 || hdr.driverStatus&^driverSense != 0
+	if r := readinessFrom(hdr.status, transport, sense[:hdr.sbLenWr]); !r.Ready {
+		return nil, errors.New(r.Reason)
+	}
+	n := len(buf) - int(hdr.resid)
+	if n < 0 || n > len(buf) {
+		n = 0
+	}
+	return buf[:n], nil
 }

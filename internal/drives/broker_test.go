@@ -23,6 +23,8 @@ type fakeEngine struct {
 	running  int32
 	maxAtOnc int32
 	gate     chan struct{} // when non-nil, every command waits on it
+	// ripDriveID is the drive ID the last rip was given.
+	ripDriveID string
 }
 
 func (f *fakeEngine) run(src makemkv.Source) {
@@ -46,7 +48,10 @@ func (f *fakeEngine) ScanSourceWithProgress(_ context.Context, src makemkv.Sourc
 	f.run(src)
 	return &makemkv.DiscScan{DriveIndex: src.DriveIndex}, nil
 }
-func (f *fakeEngine) StartRip(_ context.Context, src makemkv.Source, _ int, _, _ string, _ func(makemkv.Event), _ *makemkv.SelectionOpts) error {
+func (f *fakeEngine) StartRip(ctx context.Context, src makemkv.Source, _ int, _, _ string, _ func(makemkv.Event), _ *makemkv.SelectionOpts) error {
+	f.mu.Lock()
+	f.ripDriveID = makemkv.DriveIDFrom(ctx)
+	f.mu.Unlock()
 	f.run(src)
 	return nil
 }

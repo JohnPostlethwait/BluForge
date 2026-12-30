@@ -1044,6 +1044,12 @@ func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expect
 		slog.Info("makemkvcon: using track selection", "selection_string", selStr, "temp_home", homeDir)
 	}
 
+	driveID := DriveIDFrom(ctx)
+	var speedSetting string
+	if driveID != "" && src.IsDisc() {
+		speedSetting = enableSpeedControl(filepath.Join(homeDir, ".MakeMKV", "settings.conf"), driveID)
+	}
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("makemkv: stdout pipe: %w", err)
@@ -1061,6 +1067,21 @@ func (e *Executor) StartRip(ctx context.Context, src Source, titleID int, expect
 	guardErr, copyFailed, debugLogPath := streamRip(stdout, titleID, expectSource, expectedDuplicatesFromContext(ctx), skippedPlaylistsFromContext(ctx), kill, onEvent, target)
 
 	waitErr := waitCmd(runCtx, cmd)
+	if speedSetting != "" {
+		// Whether the rip worked or not: the setting is only a request, and this
+		// is the one record of what MakeMKV did with it.
+		path := debugLogPath
+		if path == "" {
+			path = homeDebugLog
+		}
+		lines, total := speedLogLines(path, 10)
+		attrs := []any{"source", target, "title", titleID, "drive_id", driveID,
+			"setting", speedSetting, "log_lines", total, "makemkv_log", lines}
+		if t := TraceFrom(ctx); t != nil {
+			attrs = append(attrs, "speed_commands", t.SpeedCommands())
+		}
+		slog.Info("makemkvcon: drive speed control", attrs...)
+	}
 	if err := ripStopped(ctx, guardErr, target, titleID); err != nil {
 		slog.Info("makemkvcon: rip stopped", "source", target, "title", titleID, "exit", waitErr)
 		return err
