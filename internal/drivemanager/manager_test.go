@@ -33,6 +33,34 @@ type fakeSource struct {
 	// hang holds every status probe of a device until it is closed: a drive
 	// that has stopped answering.
 	hang map[string]chan struct{}
+	// blank counts identifies still to answer "disc present, no name".
+	blank map[int]int
+	// busy marks devices the kernel is still reading for someone else.
+	busy map[string]bool
+}
+
+func (f *fakeSource) ReadsInFlight(device string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.busy[device]
+}
+
+func (f *fakeSource) setBusy(device string, busy bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busy == nil {
+		f.busy = map[string]bool{}
+	}
+	f.busy[device] = busy
+}
+
+// blankFor puts disc in drive idx, answering the next n identifies with a disc
+// that has no name.
+func (f *fakeSource) blankFor(idx int, disc string, n int) {
+	f.setDisc(idx, disc)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blank = map[int]int{idx: n}
 }
 
 func newFakeSource() *fakeSource {
@@ -64,6 +92,12 @@ func (f *fakeSource) Identify(_ context.Context, idx int) (makemkv.DriveInfo, er
 		f.loading[idx]--
 		info := f.infos[idx]
 		info.DiscName, info.State = "", makemkv.DriveStateLoading
+		return info, nil
+	}
+	if f.blank[idx] > 0 {
+		f.blank[idx]--
+		info := f.infos[idx]
+		info.DiscName = ""
 		return info, nil
 	}
 	if f.empty[idx] > 0 {
@@ -441,6 +475,7 @@ func TestAnArrivedDiscWaitsForTheDriveToBeReady(t *testing.T) {
 	src.setStatus("/dev/sr1", drives.StatusNoDisc)
 	rec := &recorder{}
 	m := NewManager(src, rec.on)
+	m.quietPoll = time.Millisecond
 	now := time.Unix(0, 0)
 	m.now = func() time.Time { return now }
 	m.refreshSlots(context.Background(), true)
@@ -672,6 +707,69 @@ func TestAnArrivedDiscIsNeverAskedAboutTwice(t *testing.T) {
 				t.Errorf("makemkvcon was asked about the disc %d times, want 1", n-1)
 			}
 		})
+	}
+}
+
+// On 2026-12-29 makemkvcon named a disc "" while other reads of it were failing
+// seven seconds at a time. BluForge kept the blank for good, though the host
+// had read the label. The disc is asked about again once those reads end, and
+// announced once, by its name.
+func TestABlankNameIsAskedAgainOnceTheDriveIsQuiet(t *testing.T) {
+	src := newFakeSource()
+	src.setBusy("/dev/sr1", true)
+	m, rec := arriveOn(t, src, func() { src.blankFor(1, "ZERO_DARK_THIRTY", 1) })
+	eventually(t, func() bool { return src.identifies() == 2 }, "the first identify")
+
+	time.Sleep(50 * time.Millisecond)
+	if n := src.identifies(); n != 2 {
+		t.Fatalf("makemkvcon was run again while the drive was being read")
+	}
+	if got := m.GetDrive(1).State(); got != StateReading {
+		t.Errorf("state while waiting = %q, want %q", got, StateReading)
+	}
+
+	src.setBusy("/dev/sr1", false)
+	eventually(t, func() bool { return rec.count(EventDiscInserted) > 0 }, "the disc to be announced")
+	if ev, _ := rec.last(EventDiscInserted); ev.DiscName != "ZERO_DARK_THIRTY" {
+		t.Errorf("announced as %q", ev.DiscName)
+	}
+	if n := rec.count(EventDiscInserted); n != 1 {
+		t.Errorf("announced %d times, want 1", n)
+	}
+}
+
+// A disc that really has no label is asked about twice and then shown as it is.
+func TestADiscWithNoNameIsStillDetected(t *testing.T) {
+	src := newFakeSource()
+	m, rec := arriveOn(t, src, func() { src.blankFor(1, "UNREADABLE", 9) })
+	eventually(t, func() bool { return rec.count(EventDiscInserted) == 1 }, "the disc to be announced")
+	if n := src.identifies(); n != 3 {
+		t.Errorf("asked about the disc %d times, want 2", n-1)
+	}
+	if got := m.GetDrive(1).State(); got != StateDetected {
+		t.Errorf("state = %q, want %q", got, StateDetected)
+	}
+}
+
+// A disc pulled during the wait ends it.
+func TestADiscPulledWhileItsNameIsAwaitedIsNotAskedAgain(t *testing.T) {
+	src := newFakeSource()
+	src.setBusy("/dev/sr1", true)
+	m, rec := arriveOn(t, src, func() { src.blankFor(1, "ZERO_DARK_THIRTY", 1) })
+	eventually(t, func() bool { return src.identifies() == 2 }, "the first identify")
+	now := time.Unix(10, 0)
+	m.now = func() time.Time { return now }
+	src.setStatus("/dev/sr1", drives.StatusTrayOpen)
+	m.watchOnce(context.Background()).Wait()
+	now = now.Add(3 * time.Second)
+	m.watchOnce(context.Background()).Wait()
+	src.setBusy("/dev/sr1", false)
+	time.Sleep(50 * time.Millisecond)
+	if n := src.identifies(); n != 2 {
+		t.Errorf("makemkvcon was run for a disc that had left")
+	}
+	if n := rec.count(EventDiscInserted); n != 0 {
+		t.Errorf("announced a disc that had left")
 	}
 }
 

@@ -783,7 +783,7 @@ function cachedScanAge() {
 		</div>
 
 		<!-- Disc name subtitle -->
-		<p class="text-secondary" style="margin-top: -1rem; margin-bottom: 1.5rem;" x-data x-text="$store.drive.discName"></p>
+		<p class="text-secondary" style="margin-top: -1rem; margin-bottom: 1.5rem;" x-data x-text="$store.drive.discName || ($store.drive.state === 'empty' || $store.drive.state === 'reading' ? '' : 'Disc with no name')"></p>
 
 		<!-- Empty drive message -->
 		<div x-data x-show="$store.drive.state === 'empty'" x-cloak class="card">

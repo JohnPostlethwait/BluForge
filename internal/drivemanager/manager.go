@@ -42,11 +42,13 @@ type DriveEvent struct {
 // Identify runs makemkvcon on one drive under its hold. ProbeStatus is the
 // eject watcher's status ioctl, the one sanctioned exception, and ProbeReady
 // sends the TEST UNIT READY that the status ioctl already starts with.
+// ReadsInFlight reads sysfs.
 type DriveSource interface {
 	Slots() ([]drives.Slot, error)
 	Identify(ctx context.Context, idx int) (makemkv.DriveInfo, error)
 	ProbeStatus(device string) drives.Status
 	ProbeReady(device string) drives.Readiness
+	ReadsInFlight(device string) bool
 }
 
 // Manager tracks drives and emits events when their state changes.
@@ -92,6 +94,9 @@ type Manager struct {
 
 	watcher *opticalWatcher
 	now     func() time.Time
+	// quietPoll is the rest between looks at whether a drive's reads have
+	// ended. See nameAgain.
+	quietPoll time.Duration
 }
 
 // readyWait is one arrived disc waiting for its drive to be ready.
@@ -125,6 +130,7 @@ func NewManager(src DriveSource, onEvent func(DriveEvent)) *Manager {
 		appearing:   make(map[int]*readyWait),
 		probing:     make(map[string]bool),
 		now:         time.Now,
+		quietPoll:   watchInterval,
 	}
 	m.watcher = newOpticalWatcher(func() time.Time { return m.now() }, physicalConfirmDuration)
 	return m
@@ -384,7 +390,8 @@ func (m *Manager) forgetLocked(idx int) {
 // identify asks drive idx what it and its disc are called, under its hold,
 // and records the answer. One identify per drive at a time.
 //
-// makemkvcon is asked once. A disc that arrived is identified only after its
+// makemkvcon is asked once, or twice when it found a disc but no name for it
+// (see nameAgain). A disc that arrived is identified only after its
 // drive answered TEST UNIT READY (see awaitReady), so makemkvcon is never
 // pointed at a drive still loading a disc. Asking again was how BluForge used
 // to cope with asking too early: it ran makemkvcon over and over against a
@@ -422,6 +429,9 @@ func (m *Manager) identify(ctx context.Context, idx int) {
 		}
 		return
 	}
+	if ctx.Err() == nil && info.HasDisc() && info.DiscName == "" {
+		info = m.nameAgain(ctx, info)
+	}
 	// Cancelled while makemkvcon answered: the disc it described has left.
 	if ctx.Err() != nil {
 		return
@@ -438,6 +448,36 @@ func (m *Manager) identify(ctx context.Context, idx int) {
 		m.logIdentity(info)
 	}
 	m.applyIdentity(info)
+}
+
+// nameAgain asks once more about a disc makemkvcon found but could not name.
+//
+// makemkvcon answers with a blank name both for a disc that has no label and
+// for one whose label it failed to read. On 2026-12-29 it did the second:
+// something outside BluForge was reading the new disc, each read failing after
+// seven seconds, and the blank was kept although the disc had a label. So the
+// question waits until the kernel has no reads of the drive outstanding, then
+// is asked one more time, and that answer stands. The wait ends early when the
+// disc leaves, through ctx. first is returned when the second ask fails.
+func (m *Manager) nameAgain(ctx context.Context, first makemkv.DriveInfo) makemkv.DriveInfo {
+	slog.Warn("drive: makemkvcon found a disc but no name; asking once more when the drive is quiet",
+		"drive_index", first.Index, "device", first.DevicePath,
+		"reads_in_flight", m.src.ReadsInFlight(first.DevicePath))
+	for m.src.ReadsInFlight(first.DevicePath) {
+		select {
+		case <-ctx.Done():
+			return first
+		case <-time.After(m.quietPoll):
+		}
+	}
+	second, err := m.src.Identify(ctx, first.Index)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("could not identify the drive", "drive_index", first.Index, "error", err)
+		}
+		return first
+	}
+	return second
 }
 
 // identifyRun is one identify on one drive.

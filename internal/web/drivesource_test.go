@@ -57,3 +57,7 @@ func (e *driveWithDiscExecutor) ProbeStatus(string) drives.Status { return drive
 func (e *driveWithDiscExecutor) ProbeReady(string) drives.Readiness {
 	return drives.Readiness{Ready: true}
 }
+
+func (s *stubExecutor) ReadsInFlight(string) bool { return false }
+
+func (e *driveWithDiscExecutor) ReadsInFlight(string) bool { return false }
