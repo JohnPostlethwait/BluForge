@@ -247,8 +247,14 @@ func (e *Executor) Identify(ctx context.Context, src Source) (DriveInfo, error) 
 	if e.isolate {
 		ctx = withIsolation(ctx, src.Device)
 	}
-	drives, err := e.runListDrives(ctx, src.Device)
+	var said []string
+	start := time.Now()
+	drives, err := e.runListDrives(ctx, src.Device, &said)
 	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("makemkvcon: could not ask about the drive", "device", src.Device,
+				"took", time.Since(start).Round(time.Millisecond).String(), "error", err, "makemkvcon_said", said)
+		}
 		return DriveInfo{}, err
 	}
 	for _, d := range drives {
@@ -258,18 +264,25 @@ func (e *Executor) Identify(ctx context.Context, src Source) (DriveInfo, error) 
 		if e.isolate || d.DevicePath == src.Device {
 			d.Index = src.DriveIndex
 			d.DevicePath = src.Device
+			if d.DiscName == "" {
+				// The answer that needs explaining later, so everything
+				// makemkvcon said goes with it, routine or not.
+				slog.Info("makemkvcon: answered without a disc name", "device", src.Device,
+					"makemkv_state", DriveStateName(d.State), "flags", d.Flags,
+					"took", time.Since(start).Round(time.Millisecond).String(), "makemkvcon_said", said)
+			}
 			return d, nil
 		}
 	}
 	return DriveInfo{}, fmt.Errorf("makemkv: %s did not report the drive at %s", src.Arg(), src.Device)
 }
 
-func (e *Executor) runListDrives(ctx context.Context, device string) ([]DriveInfo, error) {
+func (e *Executor) runListDrives(ctx context.Context, device string, said *[]string) ([]DriveInfo, error) {
 	// No time limit of its own. The limit existed because a listing ran on the
 	// poller and a hung one stopped every drive being observed. A listing now
 	// runs only for one drive, under that drive's hold, and the caller's ctx
 	// stops it on shutdown or when the disc leaves.
-	r, err := e.runListing(ctx, device)
+	r, err := e.runListing(ctx, device, said)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("makemkv: list drives: %w", err)
@@ -308,7 +321,7 @@ func (e *Executor) runListDrives(ctx context.Context, device string) ([]DriveInf
 // resets; a timed error from makemkvcon is what lines a reset up with the read
 // that hung, and a buffered listing logged nothing at all. Each message names
 // device, because two drives identify at once.
-func (e *Executor) runListing(ctx context.Context, device string) (*strings.Reader, error) {
+func (e *Executor) runListing(ctx context.Context, device string, said *[]string) (*strings.Reader, error) {
 	args := []string{"-r", "--cache=1", "info", "disc:9999"}
 	sr, ok := e.runner.(StreamRunner)
 	if !ok {
@@ -320,6 +333,9 @@ func (e *Executor) runListing(ctx context.Context, device string) (*strings.Read
 		raw.WriteByte('\n')
 		if ev, parseErr := ParseLine(line); parseErr == nil {
 			logMakeMKVEvent(ev, "identify", "device", device)
+			if ev.Type == "MSG" && ev.Message != nil {
+				*said = append(*said, fmt.Sprintf("%d %s", ev.Message.Code, ev.Message.Text))
+			}
 		}
 	}, args...)
 	return strings.NewReader(raw.String()), err

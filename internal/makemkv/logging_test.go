@@ -163,3 +163,24 @@ func TestNotableMakeMKVMessagesStayAtInfo(t *testing.T) {
 		t.Errorf("a notable message was demoted to DEBUG: %d DEBUG records", len(got))
 	}
 }
+
+// On 2026-12-29 makemkvcon gave a blank name and the log could not say what it
+// had been told: the messages that might explain it are routine, so DEBUG.
+func TestABlankNameIsLoggedWithEverythingMakeMKVSaid(t *testing.T) {
+	ex := NewExecutor(WithRunner(&streamingRunner{lines: []string{
+		`MSG:5010,0,0,"Failed to open disc","Failed to open disc"`,
+		`DRV:0,2,999,0,"BD-RE PIONEER BD-RW BDR-XD08U","","/dev/sr1"`,
+	}}))
+	c := captureRecords(t, slog.LevelInfo, func() {
+		if _, err := ex.Identify(context.Background(), DeviceSource(1, "/dev/sr1")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	out := captureLogs(t, func() { _, _ = ex.Identify(context.Background(), DeviceSource(1, "/dev/sr1")) })
+	if len(c.messagesAt(slog.LevelInfo)) != 1 {
+		t.Errorf("want one INFO line, got %d", len(c.messagesAt(slog.LevelInfo)))
+	}
+	if !strings.Contains(out, `makemkv_state="disc inserted"`) || !strings.Contains(out, "5010 Failed to open disc") {
+		t.Errorf("the line does not explain the answer:\n%s", out)
+	}
+}

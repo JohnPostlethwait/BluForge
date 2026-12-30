@@ -80,6 +80,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             MAKEMKV_VERSION=1.18.3
+            REVISION=${{ github.sha }}
 
   cleanup:
     name: Clean Up Untagged Images

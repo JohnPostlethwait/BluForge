@@ -1,8 +1,10 @@
 package workflow
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/johnpostlethwait/bluforge/internal/makemkv"
 )
@@ -90,5 +92,19 @@ func TestAnOrdinaryRipCarriesNoNote(t *testing.T) {
 	}
 	if jobs[0].SalvageNote != "" {
 		t.Errorf("an ordinary rip was marked salvaged: %q", jobs[0].SalvageNote)
+	}
+
+	// The rip is still running. Let it finish before its directory is removed.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		jobs, err = store.ListAllJobs(10, 0)
+		left, _ := filepath.Glob(filepath.Join(outputDir, ".rip-*"))
+		if err == nil && len(jobs) > 0 && jobs[0].Status == "completed" && len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the rip did not finish: jobs %+v, left %v, err %v", jobs, left, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

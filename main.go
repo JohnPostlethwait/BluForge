@@ -29,6 +29,9 @@ import (
 	"github.com/johnpostlethwait/bluforge/internal/workflow"
 )
 
+// revision is the commit this binary was built from, set by the Docker build.
+var revision = "unknown"
+
 func main() {
 	// 0. The drive-isolation helper. BluForge re-executes itself with this
 	// argument to run one makemkvcon confined to one drive; see
@@ -56,6 +59,7 @@ func main() {
 	// First statement in the process: everything below this line logs, and a
 	// level read any later could not govern the lines already emitted.
 	logging.Configure(os.Stdout, os.Getenv(logging.LevelEnv))
+	slog.Info("BluForge starting", "revision", revision)
 
 	// 1b. Capture the umask before anything else starts a goroutine. Reading it
 	// means briefly setting it to 0, so this has to happen while the process is
@@ -220,7 +224,8 @@ func main() {
 	var srv *web.Server
 	var driveMgr *drivemanager.Manager
 	driveMgr = drivemanager.NewManager(broker, func(ev drivemanager.DriveEvent) {
-		slog.Info("drive event", "type", ev.Type, "drive_index", ev.DriveIndex, "disc_name", ev.DiscName)
+		slog.Info("drive event", "type", ev.Type, "drive_index", ev.DriveIndex,
+			"device", ev.DevicePath, "state", ev.State, "disc_name", ev.DiscName)
 		data, err := json.Marshal(ev)
 		if err != nil {
 			slog.Error("failed to marshal drive event", "error", err)

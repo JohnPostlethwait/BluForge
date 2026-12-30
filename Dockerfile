@@ -8,7 +8,8 @@ COPY go.mod go.sum* ./
 RUN go mod download 2>/dev/null || true
 COPY . .
 RUN go install github.com/a-h/templ/cmd/templ@v0.3.1020 && templ generate
-RUN CGO_ENABLED=0 go build -o bluforge .
+ARG REVISION=unknown
+RUN CGO_ENABLED=0 go build -ldflags "-X main.revision=${REVISION}" -o bluforge .
 
 # Stage 2: Runtime
 FROM ubuntu:24.04

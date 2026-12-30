@@ -64,6 +64,12 @@ func TestQueueStopsWhenTheDiscWillNotOpen(t *testing.T) {
 	_ = engine.Submit(otherRunning)
 	waitUntil(t, func() bool { return engine.IsActive(1) })
 	_ = engine.Submit(otherQueued)
+	// Active is set before makemkvcon runs; wait for both runs to have begun.
+	waitUntil(t, func() bool {
+		exec.mu.Lock()
+		defer exec.mu.Unlock()
+		return exec.calls == 2
+	})
 
 	exec.release <- struct{}{} // drive 0's rip fails to open the disc
 	waitUntil(t, func() bool {

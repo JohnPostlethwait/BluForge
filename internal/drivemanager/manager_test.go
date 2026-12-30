@@ -1,8 +1,11 @@
 package drivemanager
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -828,4 +831,89 @@ func TestSetDriveStateAnnouncesIt(t *testing.T) {
 	if !ok || ev.State != StateRecovering || ev.DevicePath != "/dev/sr1" {
 		t.Errorf("state change = %+v", ev)
 	}
+}
+
+// A recovery ends by setting its drive back to "detected". If the disc left
+// while it ran, that showed a disc in an empty drive.
+func TestDetectedIsNotTakenForADriveWithNoDisc(t *testing.T) {
+	src := newFakeSource()
+	src.attach(1, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "")
+	src.setStatus("/dev/sr1", drives.StatusNoDisc)
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+
+	m.SetDriveState(1, StateRecovering)
+	m.SetDriveState(1, StateDetected)
+	if got := m.GetDrive(1).State(); got != StateEmpty {
+		t.Errorf("state = %q, want %q", got, StateEmpty)
+	}
+}
+
+// The log alone has to explain the state on the page: what the drive said, and
+// each state change with its reason.
+func TestTheLogExplainsADiscsArrival(t *testing.T) {
+	var buf lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	src := newFakeSource()
+	_, rec := arriveOn(t, src, func() { src.setDisc(1, "IP_MAN") })
+	eventually(t, func() bool { return rec.count(EventDiscInserted) == 1 }, "the disc to be announced")
+	for _, want := range []string{
+		`msg="drive: status" drive_index=1 device=/dev/sr1 was="no disc" now="disc ok"`,
+		`from=empty to=reading reason="a disc arrived"`,
+		`from=reading to=detected reason="makemkvcon reports a disc"`,
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("log lacks %s\n%s", want, buf.String())
+		}
+	}
+}
+
+// A drive that stops answering says so once, not every second and not never.
+func TestAnUnansweredStatusCheckIsLoggedOnce(t *testing.T) {
+	var buf lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	src := newFakeSource()
+	src.attach(1, "BD-RE HL-DT-ST BD-RE BU40N 1.03 SER1", "")
+	src.setStatus("/dev/sr1", drives.StatusNoDisc)
+	m := NewManager(src, (&recorder{}).on)
+	m.refreshSlots(context.Background(), true)
+	hang := make(chan struct{})
+	src.mu.Lock()
+	src.hang = map[string]chan struct{}{"/dev/sr1": hang}
+	src.mu.Unlock()
+	hung := m.watchOnce(context.Background())
+	for i := 0; i < 3; i++ {
+		m.watchOnce(context.Background()).Wait()
+	}
+	if n := strings.Count(buf.String(), "has not answered the last status check"); n != 1 {
+		t.Errorf("logged %d times, want 1", n)
+	}
+	close(hang)
+	hung.Wait()
+	if !strings.Contains(buf.String(), "answered the late status check") {
+		t.Error("the answer was not logged")
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

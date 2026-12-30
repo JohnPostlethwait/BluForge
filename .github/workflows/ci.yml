@@ -111,6 +111,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             MAKEMKV_VERSION=1.18.3
+            REVISION=${{ github.sha }}
 
       # The tags are derived, so say what they came out as rather than making
       # someone reconstruct them from the branch name.

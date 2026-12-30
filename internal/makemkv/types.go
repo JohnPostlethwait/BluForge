@@ -16,6 +16,25 @@ const (
 	DriveStateUnmounting  = 257
 )
 
+// DriveStateName names a DriveState for the log.
+func DriveStateName(state int) string {
+	switch state {
+	case DriveStateEmptyClosed:
+		return "empty"
+	case DriveStateEmptyOpen:
+		return "tray open"
+	case DriveStateInserted:
+		return "disc inserted"
+	case DriveStateLoading:
+		return "loading"
+	case DriveStateNoDrive:
+		return "no drive"
+	case DriveStateUnmounting:
+		return "unmounting"
+	}
+	return "unknown"
+}
+
 // DriveInfo represents a physical disc drive detected by MakeMKV.
 type DriveInfo struct {
 	Index int
