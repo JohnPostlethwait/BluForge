@@ -16,7 +16,7 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG MAKEMKV_VERSION=1.18.3
+ARG MAKEMKV_VERSION=2.1.0
 ENV MAKEMKV_VERSION=${MAKEMKV_VERSION}
 
 # Runtime dependencies + build tools required for MakeMKV compilation at first start.

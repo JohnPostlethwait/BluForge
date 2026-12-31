@@ -12,7 +12,7 @@ fi
 # ------------------------------------------------------------------------------
 
 # --- NEW: MakeMKV install function --------------------------------------------
-MAKEMKV_VERSION="${MAKEMKV_VERSION:-1.18.3}"
+MAKEMKV_VERSION="${MAKEMKV_VERSION:-2.1.0}"
 MAKEMKV_CACHE_DIR="/config/makemkv-${MAKEMKV_VERSION}"
 
 install_makemkv() {

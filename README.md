@@ -59,7 +59,7 @@ services:
       - /dev/sg0:/dev/sg0
     environment:
       - MAKEMKV_ACCEPT_EULA=yes           # Required: must be "yes" to confirm acceptance of the MakeMKV EULA at https://www.makemkv.com/eula/
-      - MAKEMKV_VERSION=1.18.3    # MakeMKV version to install. Tested: 1.18.3
+      - MAKEMKV_VERSION=2.1.0    # MakeMKV version to install. Tested: 2.1.0
       - BLUFORGE_AUTO_RIP=false
 ```
 
@@ -100,7 +100,7 @@ BluForge loads configuration from `/config/config.yaml` with environment variabl
 | Setting | Env Var | Default | Description |
 |---------|---------|---------|-------------|
 | *(required)* | `MAKEMKV_ACCEPT_EULA` | *(none)* | Must be `yes` to confirm acceptance of the [MakeMKV EULA](https://www.makemkv.com/eula/) and allow the container to start |
-| *(install)* | `MAKEMKV_VERSION` | `1.18.3` | MakeMKV version to download and compile at first startup. Tested version: `1.18.3` |
+| *(install)* | `MAKEMKV_VERSION` | `2.1.0` | MakeMKV version to download and compile at first startup. Tested version: `2.1.0` |
 | *(optional)* | `MAKEMKV_KEY` | *(none)* | MakeMKV registration key. Can also be set at runtime via the Settings page. Free beta key available at the [MakeMKV forum](https://www.makemkv.com/forum/viewtopic.php?t=1053). |
 | *(optional)* | `BLUFORGE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error`. `debug` adds every `makemkvcon` invocation, including the drive poll — useful when diagnosing, noisy otherwise. A failed rip reports what MakeMKV said at any level. |
 | `port` | `BLUFORGE_PORT` | `9160` | HTTP server port |

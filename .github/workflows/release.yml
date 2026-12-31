@@ -79,7 +79,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            MAKEMKV_VERSION=1.18.3
+            MAKEMKV_VERSION=2.1.0
             REVISION=${{ github.sha }}
 
   cleanup:
